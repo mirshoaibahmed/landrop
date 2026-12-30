@@ -8,33 +8,35 @@ if (largeFileMode) {
         "https://jimmywarting.github.io/StreamSaver.js/mitm.html?version=2.0.0";
 }
 
-let deviceId = localStorage.getItem("landrop_device_id");
+let deviceId = null;
+let deviceKey = localStorage.getItem("landrop_device_key");
 let deviceName = localStorage.getItem("landrop_device_name");
-let selectedPeer = null;
+let connectedPeer = null;
+let outgoingRequest = null;
+let incomingRequest = null;
 let roomId = null;
 
 let peerConnection = null;
 let dataChannel = null;
 
-let pendingFiles = [];
-let currentReceiveFileIndex = 0;
-let incomingFilesMeta = [];
 let summaryCard = null;
-let summaryProgress = 0;
-let totalTransferBytes = 0;
-let transferredBytes = 0;
 
 let transferQueue = [];
 let isProcessingQueue = false;
-let activeQueueItem = null;
-let queueAcceptResolver = null;
 
-let activeTransferCancelled = false;
-let activeTransferId = null;
-let activeSenderCard = null;
-let activeTransferPaused = false;
-let activeTransferPauseResolver = null;
-let pauseWaitQueue = [];
+// Sending and receiving each have their own session, so pausing, cancelling
+// or failing one direction never touches the other.
+let sendSession = null;
+let receiveSession = null;
+let receiveChain = Promise.resolve();
+const cancelledTransferIds = new Set();
+
+const CHUNK_SIZE = 16 * 1024;
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const LOW_BUFFERED_BYTES = 256 * 1024;
+const MAX_UNCONFIRMED_BYTES = 8 * 1024 * 1024;
+const CONFIRM_EVERY_BYTES = 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 60 * 1000;
 
 let lastTransferStatusMessage = null;
 let screenWakeLock = null;
@@ -147,12 +149,27 @@ if (!deviceName) {
 
 deviceNameInput.value = deviceName;
 
+if (!deviceKey) {
+    deviceKey = randomId();
+    localStorage.setItem("landrop_device_key", deviceKey);
+}
+
 const rtcConfig = {
     iceServers: []
 };
 
-function generateRoomId() {
-    return "room-" + Date.now() + "-" + Math.random().toString(36).substring(2, 12);
+function randomId() {
+    return toHex(crypto.getRandomValues(new Uint8Array(16)));
+}
+
+// Names of files and devices come from other people. They must be escaped
+// before they go into HTML, or a name could run code in this page.
+function escapeHtml(text) {
+    const element = document.createElement("div");
+
+    element.textContent = text;
+
+    return element.innerHTML;
 }
 
 function formatBytes(bytes) {
@@ -208,7 +225,8 @@ function showModal({
     message,
     details = null,
     confirmText = "Confirm",
-    cancelText = "Cancel"
+    cancelText = "Cancel",
+    signal = null
 }) {
     return new Promise((resolve) => {
         const overlay = document.createElement("div");
@@ -281,6 +299,10 @@ function showModal({
             }
         };
 
+        if (signal) {
+            signal.addEventListener("abort", () => finish(false), { once: true });
+        }
+
         confirmBtn.addEventListener("click", () => finish(true));
         cancelBtn.addEventListener("click", () => finish(false));
 
@@ -301,19 +323,23 @@ function showModal({
     });
 }
 
-async function calculateSHA256FromArrayBuffer(arrayBuffer) {
-    const hashBuffer = await crypto.subtle.digest("SHA-256", arrayBuffer);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-
-    return hashArray
-        .map(byte => byte.toString(16).padStart(2, "0"))
-        .join("");
+async function digestBytes(data) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
 }
 
-async function calculateSHA256FromFile(file) {
-    const arrayBuffer = await file.arrayBuffer();
+function toHex(bytes) {
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
 
-    return calculateSHA256FromArrayBuffer(arrayBuffer);
+// The whole-file check chains the chunk hashes together, so neither side has
+// to load the full file into memory.
+function extendFileDigest(fileDigest, chunkDigest) {
+    const joined = new Uint8Array(64);
+
+    joined.set(fileDigest);
+    joined.set(chunkDigest, 32);
+
+    return digestBytes(joined);
 }
 
 function updateProgress(percent, speedMbps) {
@@ -327,7 +353,7 @@ function createTransferCard(fileName, direction) {
     card.className = "transfer-card";
 
     card.innerHTML = `
-        <h4>${direction}: ${fileName}</h4>
+        <h4>${direction}: ${escapeHtml(fileName)}</h4>
         <progress value="0" max="100"></progress>
         <p class="percent">0%</p>
         <p class="speed">0 MB/s</p>
@@ -338,7 +364,7 @@ function createTransferCard(fileName, direction) {
     return card;
 }
 
-function createTransferSummary(folderName, fileCount, totalSize) {
+function createTransferSummary(session, folderName, fileCount, totalSize) {
 
     if (summaryCard) {
         summaryCard.remove();
@@ -350,7 +376,7 @@ function createTransferSummary(folderName, fileCount, totalSize) {
         "transfer-summary-card";
 
     summaryCard.innerHTML = `
-        <h3>📁 ${folderName}</h3>
+        <h3>📁 ${escapeHtml(folderName)}</h3>
 
         <div class="summary-line"></div>
 
@@ -391,19 +417,12 @@ function createTransferSummary(folderName, fileCount, totalSize) {
 
     transferContainer.prepend(summaryCard);
 
-    const summaryCancelBtn = summaryCard.querySelector(".summary-cancel-btn");
-
-    if (summaryCancelBtn) {
-        summaryCancelBtn.addEventListener("click", () => {
-            cancelActiveTransfer("user_cancelled");
-        });
-    }
-
-    const summaryPauseBtn = summaryCard.querySelector(".summary-pause-btn");
-
-    if (summaryPauseBtn) {
-        summaryPauseBtn.addEventListener("click", toggleActiveTransferPause);
-    }
+    summaryCard
+        .querySelector(".summary-cancel-btn")
+        .addEventListener("click", () => cancelTransfer(session));
+    summaryCard
+        .querySelector(".summary-pause-btn")
+        .addEventListener("click", () => togglePause(session));
 }
 
 function updateTransferCard(card, percent, speedMbps) {
@@ -420,20 +439,160 @@ function setTransferCardSpeedText(card, text) {
     card.querySelector(".speed").innerText = text;
 }
 
-function markTransferCardComplete(card) {
+function markTransferCardComplete(card, text = "Completed ✓") {
     if (!card) return;
 
     card.querySelector("progress").value = 100;
     card.querySelector(".percent").innerText = "100%";
-    card.querySelector(".speed").innerText = "Completed ✓";
+    setTransferCardSpeedText(card, text);
+    removeTransferControls(card);
 }
 
-function generateTransferId() {
-    return "transfer-" + Date.now() + "-" + Math.random().toString(36).substring(2, 10);
+function markTransferCardStopped(card, text) {
+    if (!card) return;
+
+    card.classList.remove("transfer-paused");
+    card.classList.add("transfer-cancelled");
+    setTransferCardSpeedText(card, text);
+    removeTransferControls(card);
+}
+
+function removeTransferControls(card) {
+    card
+        .querySelectorAll(".transfer-pause-btn, .transfer-cancel-btn")
+        .forEach(button => button.remove());
+}
+
+function createSession(direction, id) {
+    return {
+        direction,
+        id,
+        channel: dataChannel,
+        paused: false,
+        ended: null,
+        waiters: [],
+        openCards: new Set()
+    };
+}
+
+function isSessionRunning(session) {
+    return Boolean(session) && !session.ended;
+}
+
+function findRunningSession(transferId) {
+    return [sendSession, receiveSession].find(session =>
+        isSessionRunning(session) && session.id === transferId
+    );
+}
+
+function wakeSession(session) {
+    const waiters = session.waiters;
+
+    session.waiters = [];
+    waiters.forEach(resolve => resolve());
+}
+
+function assertSessionRunning(session) {
+    if (session.ended) {
+        throw new Error(session.ended.message);
+    }
+}
+
+// Waits until the condition holds, and throws as soon as the session ends.
+async function waitUntil(session, condition) {
+    assertSessionRunning(session);
+
+    while (!condition()) {
+        await new Promise(resolve => session.waiters.push(resolve));
+        assertSessionRunning(session);
+    }
+}
+
+function sendControl(session, message) {
+    if (session.channel.readyState !== "open") return;
+
+    session.channel.send(JSON.stringify({
+        ...message,
+        transferId: session.id
+    }));
+}
+
+function endSession(session, state, message) {
+    if (!isSessionRunning(session)) return;
+
+    session.ended = { state, message };
+    session.paused = false;
+
+    if (state !== "Completed") {
+        session.openCards.forEach(card => markTransferCardStopped(card, state));
+
+        if (session.direction === "receive") {
+            markSummaryStopped(state);
+            session.prompt.abort();
+
+            if (session.file) {
+                discardReceivedFile(session.file);
+            }
+        }
+    }
+
+    session.openCards.clear();
+    statusText.innerText = message;
+    wakeSession(session);
+
+    if (!isActiveTransferRunning()) {
+        releaseTransferSafety();
+    }
+}
+
+function cancelTransfer(session) {
+    if (!isSessionRunning(session)) return;
+
+    sendControl(session, {
+        type: "transfer_cancelled",
+        reason: "user_cancelled"
+    });
+    endSession(session, "Cancelled", "Transfer cancelled");
+}
+
+function handlePeerTransferCancelled(message) {
+    const session = findRunningSession(message.transferId);
+
+    if (!session) {
+        // The request for this transfer may still be waiting in the queue.
+        cancelledTransferIds.add(message.transferId);
+        return;
+    }
+
+    if (message.reason === "error") {
+        endSession(session, "Failed", "Transfer failed on the other device");
+    } else {
+        endSession(session, "Cancelled", "Transfer cancelled by peer");
+    }
+}
+
+function handleConnectionLost() {
+    const interrupted =
+        isActiveTransferRunning() ||
+        transferQueue.some(item => item.state === "Queued");
+
+    // Queued files were meant for this device, so they must not be sent to
+    // whichever device connects next.
+    transferQueue.forEach(item => {
+        if (item.state === "Queued") {
+            item.state = "Failed";
+        }
+    });
+
+    endSession(sendSession, "Failed", "Connection lost. Transfer failed.");
+    endSession(receiveSession, "Failed", "Connection lost. Transfer failed.");
+    renderQueueCard();
+
+    return interrupted;
 }
 
 function isActiveTransferRunning() {
-    return Boolean(activeTransferId) && !activeTransferCancelled;
+    return isSessionRunning(sendSession) || isSessionRunning(receiveSession);
 }
 
 async function acquireTransferWakeLock() {
@@ -494,348 +653,92 @@ function setTransferStatus(message) {
     rememberTransferStatus(message);
 }
 
-function beginActiveTransfer(transferId) {
-    activeTransferId = transferId;
-    activeTransferCancelled = false;
-    activeTransferPaused = false;
-    lastTransferStatusMessage = null;
-    resumePauseWaiters();
-    acquireTransferWakeLock();
-}
+function applyPauseState(session, paused, message) {
+    session.paused = paused;
 
-function resumePauseWaiters() {
-    pauseWaitQueue.forEach(resolve => resolve());
-    pauseWaitQueue = [];
-    activeTransferPauseResolver = null;
-}
+    const cards = [...session.openCards];
 
-async function waitIfPaused() {
-    while (activeTransferPaused && !activeTransferCancelled) {
-        await new Promise((resolve) => {
-            pauseWaitQueue.push(resolve);
-            activeTransferPauseResolver = resolve;
-        });
-    }
-}
-
-function sendTransferPaused(reason) {
-    if (!dataChannel || dataChannel.readyState !== "open") {
-        return;
+    if (session.direction === "receive" && summaryCard) {
+        cards.push(summaryCard);
     }
 
-    dataChannel.send(JSON.stringify({
-        type: "transfer_paused",
-        transferId: activeTransferId,
-        reason
-    }));
-}
+    cards.forEach(card => {
+        const pauseBtn = card.querySelector(".transfer-pause-btn");
+        const speed = card.querySelector(".speed, #summarySpeed");
 
-function sendTransferResumed() {
-    if (!dataChannel || dataChannel.readyState !== "open") {
-        return;
-    }
+        card.classList.toggle("transfer-paused", paused);
 
-    dataChannel.send(JSON.stringify({
-        type: "transfer_resumed",
-        transferId: activeTransferId
-    }));
-}
+        if (pauseBtn) {
+            pauseBtn.textContent = paused ? "Resume" : "Pause";
+        }
 
-function updatePauseButtonLabels() {
-    document.querySelectorAll(".transfer-pause-btn").forEach(button => {
-        button.textContent = activeTransferPaused ? "Resume" : "Pause";
+        if (paused && speed) {
+            speed.innerText = "Paused";
+        }
     });
+
+    setTransferStatus(message);
+    wakeSession(session);
 }
 
-function markCardPaused(card) {
-    if (!card) return;
+function togglePause(session) {
+    if (!isSessionRunning(session)) return;
 
-    card.classList.add("transfer-paused");
-    setTransferCardSpeedText(card, "Paused");
+    const paused = !session.paused;
 
-    const pauseBtn = card.querySelector(".transfer-pause-btn");
+    sendControl(session, {
+        type: paused ? "transfer_paused" : "transfer_resumed"
+    });
+    applyPauseState(
+        session,
+        paused,
+        paused ? "Transfer paused" : "Transfer resumed"
+    );
+}
 
-    if (pauseBtn) {
-        pauseBtn.textContent = "Resume";
+function handlePeerPauseChange(message) {
+    const session = findRunningSession(message.transferId);
+    const paused = message.type === "transfer_paused";
+
+    if (!session) return;
+
+    applyPauseState(
+        session,
+        paused,
+        paused ? "Transfer paused by peer" : "Transfer resumed by peer"
+    );
+}
+
+function addTransferControls(session, card) {
+    [
+        ["transfer-pause-btn", session.paused ? "Resume" : "Pause", togglePause],
+        ["transfer-cancel-btn", "Cancel", cancelTransfer]
+    ].forEach(([className, text, action]) => {
+        const button = document.createElement("button");
+
+        button.type = "button";
+        button.className = className;
+        button.textContent = text;
+        button.addEventListener("click", () => action(session));
+        card.appendChild(button);
+    });
+
+    session.openCards.add(card);
+}
+
+function setSummaryStatus(text) {
+    if (summaryCard) {
+        summaryCard.querySelector("#summarySpeed").innerText = text;
     }
 }
 
-function markSummaryPaused() {
-    if (!summaryCard) return;
-
-    summaryCard.classList.add("transfer-paused");
-
-    const summarySpeed = summaryCard.querySelector("#summarySpeed");
-
-    if (summarySpeed) {
-        summarySpeed.innerText = "Paused";
-    }
-
-    const pauseBtn = summaryCard.querySelector(".transfer-pause-btn");
-
-    if (pauseBtn) {
-        pauseBtn.textContent = "Resume";
-    }
-}
-
-function markCardResumed(card) {
-    if (!card) return;
-
-    card.classList.remove("transfer-paused");
-
-    const pauseBtn = card.querySelector(".transfer-pause-btn");
-
-    if (pauseBtn) {
-        pauseBtn.textContent = "Pause";
-    }
-}
-
-function markSummaryResumed() {
+function markSummaryStopped(text) {
     if (!summaryCard) return;
 
     summaryCard.classList.remove("transfer-paused");
-
-    const pauseBtn = summaryCard.querySelector(".transfer-pause-btn");
-
-    if (pauseBtn) {
-        pauseBtn.textContent = "Pause";
-    }
-}
-
-function pauseActiveTransfer(reason) {
-    if (
-        activeTransferPaused ||
-        activeTransferCancelled ||
-        !activeTransferId
-    ) {
-        return;
-    }
-
-    activeTransferPaused = true;
-
-    sendTransferPaused(reason);
-
-    markCardPaused(currentReceiveCard);
-    markCardPaused(activeSenderCard);
-    markSummaryPaused();
-    updatePauseButtonLabels();
-
-    setTransferStatus("Transfer paused");
-}
-
-function resumeActiveTransfer() {
-    if (!activeTransferPaused || activeTransferCancelled) {
-        return;
-    }
-
-    activeTransferPaused = false;
-
-    sendTransferResumed();
-    resumePauseWaiters();
-
-    markCardResumed(currentReceiveCard);
-    markCardResumed(activeSenderCard);
-    markSummaryResumed();
-    updatePauseButtonLabels();
-
-    setTransferStatus("Transfer resumed");
-}
-
-function toggleActiveTransferPause() {
-    if (activeTransferPaused) {
-        resumeActiveTransfer();
-    } else {
-        pauseActiveTransfer("user_paused");
-    }
-}
-
-function handlePeerTransferPaused(message) {
-    if (
-        message.transferId &&
-        activeTransferId &&
-        message.transferId !== activeTransferId
-    ) {
-        return;
-    }
-
-    activeTransferPaused = true;
-
-    markCardPaused(currentReceiveCard);
-    markCardPaused(activeSenderCard);
-    markSummaryPaused();
-    updatePauseButtonLabels();
-
-    setTransferStatus("Transfer paused by peer");
-}
-
-function handlePeerTransferResumed(message) {
-    if (
-        message.transferId &&
-        activeTransferId &&
-        message.transferId !== activeTransferId
-    ) {
-        return;
-    }
-
-    activeTransferPaused = false;
-    resumePauseWaiters();
-
-    markCardResumed(currentReceiveCard);
-    markCardResumed(activeSenderCard);
-    markSummaryResumed();
-    updatePauseButtonLabels();
-
-    setTransferStatus("Transfer resumed by peer");
-}
-
-function addPauseResumeButtonToCard(card) {
-    if (!card || card.querySelector(".transfer-pause-btn")) {
-        return;
-    }
-
-    const pauseBtn = document.createElement("button");
-
-    pauseBtn.type = "button";
-    pauseBtn.className = "transfer-pause-btn";
-    pauseBtn.textContent = "Pause";
-    pauseBtn.addEventListener("click", toggleActiveTransferPause);
-
-    const cancelBtn = card.querySelector(".transfer-cancel-btn");
-
-    if (cancelBtn) {
-        card.insertBefore(pauseBtn, cancelBtn);
-    } else {
-        card.appendChild(pauseBtn);
-    }
-}
-
-function addCancelButtonToCard(card, onCancel) {
-    if (!card || card.querySelector(".transfer-cancel-btn")) {
-        return;
-    }
-
-    const cancelBtn = document.createElement("button");
-
-    cancelBtn.type = "button";
-    cancelBtn.className = "transfer-cancel-btn";
-    cancelBtn.textContent = "Cancel";
-    cancelBtn.addEventListener("click", onCancel);
-    card.appendChild(cancelBtn);
-}
-
-function markCardCancelled(card) {
-    if (!card) return;
-
-    card.classList.add("transfer-cancelled");
-    setTransferCardSpeedText(card, "Cancelled");
-
-    const cancelBtn = card.querySelector(".transfer-cancel-btn");
-    const pauseBtn = card.querySelector(".transfer-pause-btn");
-
-    if (cancelBtn) {
-        cancelBtn.remove();
-    }
-
-    if (pauseBtn) {
-        pauseBtn.remove();
-    }
-}
-
-function markSummaryCancelled() {
-    if (!summaryCard) return;
-
     summaryCard.classList.add("transfer-cancelled");
-
-    const summarySpeed = summaryCard.querySelector("#summarySpeed");
-
-    if (summarySpeed) {
-        summarySpeed.innerText = "Cancelled";
-    }
-
-    const cancelBtn = summaryCard.querySelector(".summary-cancel-btn");
-    const pauseBtn = summaryCard.querySelector(".transfer-pause-btn");
-
-    if (cancelBtn) {
-        cancelBtn.remove();
-    }
-
-    if (pauseBtn) {
-        pauseBtn.remove();
-    }
-}
-
-function sendTransferCancelled(reason) {
-    if (!dataChannel || dataChannel.readyState !== "open") {
-        return;
-    }
-
-    dataChannel.send(JSON.stringify({
-        type: "transfer_cancelled",
-        transferId: activeTransferId,
-        reason
-    }));
-}
-
-async function cleanupCancelledTransfer() {
-    await abortReceiveStream();
-    receivedBuffers = [];
-    pendingChunkMeta = null;
-    receiveChunkError = false;
-    receivedBytes = 0;
-}
-
-async function cancelActiveTransfer(reason) {
-    if (activeTransferCancelled) {
-        return;
-    }
-
-    activeTransferCancelled = true;
-    activeTransferPaused = false;
-    resumePauseWaiters();
-
-    sendTransferCancelled(reason);
-
-    if (queueAcceptResolver) {
-        queueAcceptResolver(false);
-        queueAcceptResolver = null;
-    }
-
-    markCardCancelled(currentReceiveCard);
-    markCardCancelled(activeSenderCard);
-    markSummaryCancelled();
-
-    setTransferStatus("Transfer cancelled");
-
-    await cleanupCancelledTransfer();
-    releaseTransferSafety();
-}
-
-async function handlePeerTransferCancelled(message) {
-    if (
-        message.transferId &&
-        activeTransferId &&
-        message.transferId !== activeTransferId
-    ) {
-        return;
-    }
-
-    activeTransferCancelled = true;
-    activeTransferPaused = false;
-    resumePauseWaiters();
-
-    if (queueAcceptResolver) {
-        queueAcceptResolver(false);
-        queueAcceptResolver = null;
-    }
-
-    await cleanupCancelledTransfer();
-
-    markCardCancelled(currentReceiveCard);
-    markCardCancelled(activeSenderCard);
-    markSummaryCancelled();
-
-    setTransferStatus("Transfer cancelled by peer");
-    releaseTransferSafety();
+    setSummaryStatus(text);
+    removeTransferControls(summaryCard);
 }
 
 function generateQueueId() {
@@ -868,6 +771,10 @@ function setQueueItemState(item, state) {
     renderQueueCard();
 }
 
+function isQueueItemFinished(item) {
+    return ["Completed", "Failed", "Cancelled", "Rejected"].includes(item.state);
+}
+
 function getQueueCounts() {
     const queued = transferQueue.filter(item => item.state === "Queued").length;
     const sending = transferQueue.filter(item =>
@@ -888,7 +795,7 @@ function renderQueueCard() {
     }
 
     const { queued, sending } = getQueueCounts();
-    const hasCompleted = transferQueue.some(item => item.state === "Completed");
+    const hasFinished = transferQueue.some(isQueueItemFinished);
 
     queueContainer.innerHTML = `
         <div class="queue-card">
@@ -905,7 +812,7 @@ function renderQueueCard() {
                     <li class="queue-item queue-state-${item.state.toLowerCase()}">
                         <div class="queue-item-main">
                             <span class="queue-index">${index + 1}.</span>
-                            <span class="queue-label">${item.label}</span>
+                            <span class="queue-label">${escapeHtml(item.label)}</span>
                             <span class="queue-state">${item.state}</span>
                         </div>
                         ${item.state === "Queued"
@@ -920,9 +827,9 @@ function renderQueueCard() {
                 `).join("")}
             </ol>
 
-            ${hasCompleted
+            ${hasFinished
                 ? `<button type="button" class="queue-clear-btn">
-                    Clear Completed
+                    Clear Finished
                 </button>`
                 : ""}
         </div>
@@ -943,194 +850,125 @@ function cancelQueueItem(queueId) {
 }
 
 function clearCompletedQueueItems() {
-    transferQueue = transferQueue.filter(item => item.state !== "Completed");
+    transferQueue = transferQueue.filter(item => !isQueueItemFinished(item));
     renderQueueCard();
 }
 
-function waitForQueueAccept() {
-    return new Promise((resolve) => {
-        queueAcceptResolver = resolve;
-    });
-}
-
-async function prepareQueueFiles(item) {
-    let files = item.files.filter(file => file.size > 0);
-
-    if (item.zipMode) {
-        statusText.innerText = "Building ZIP...";
-
-        const zip = new JSZip();
-
-        for (const file of files) {
-            if (activeTransferCancelled) {
-                return files;
-            }
-
-            const relativePath = file.webkitRelativePath || file.name;
-
-            zip.file(relativePath, file);
-        }
-
-        if (activeTransferCancelled) {
-            return files;
-        }
-
-        const blob = await zip.generateAsync({
-            type: "blob"
-        });
-
-        files = [
-            new File(
-                [blob],
-                "Documents.zip",
-                { type: "application/zip" }
-            )
-        ];
+async function prepareQueueFiles(session, item) {
+    if (!item.zipMode) {
+        return item.files;
     }
 
-    item.preparedFiles = files;
+    statusText.innerText = "Building ZIP...";
 
-    return files;
-}
+    const zip = new JSZip();
 
-async function sendPendingFilesForQueue(item) {
-    const files = item.preparedFiles || [];
-
-    if (files.length === 0) return;
-
-    for (let i = 0; i < files.length; i++) {
-        if (activeTransferCancelled) {
-            break;
-        }
-
-        await waitIfPaused();
-
-        if (activeTransferCancelled) {
-            break;
-        }
-
-        const sent = await sendSingleFile(files[i], i + 1, files.length);
-
-        if (!sent || activeTransferCancelled) {
-            break;
-        }
+    for (const file of item.files) {
+        zip.file(file.webkitRelativePath || file.name, file);
     }
 
-    if (activeTransferCancelled) {
-        return;
-    }
+    const blob = await zip.generateAsync({ type: "blob" });
 
-    setQueueItemState(item, "Verifying");
+    assertSessionRunning(session);
 
-    dataChannel.send(JSON.stringify({
-        type: "all_complete"
-    }));
+    return [
+        new File([blob], "Documents.zip", { type: "application/zip" })
+    ];
 }
 
-async function runQueueTransfer(item) {
-    activeQueueItem = item;
-    beginActiveTransfer(item.id);
+async function runQueueTransfer(session, item) {
     setQueueItemState(item, "Preparing");
 
-    const files = await prepareQueueFiles(item);
+    const files = await prepareQueueFiles(session, item);
 
-    if (activeTransferCancelled) {
-        return;
-    }
-
-    pendingFiles = files;
-
-    const fileMetaList = files.map(file => ({
-        name: file.name,
-        size: file.size,
-        relativePath: file.webkitRelativePath || file.name
-    }));
-
-    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
-
-    dataChannel.send(JSON.stringify({
+    sendControl(session, {
         type: "files_request",
-        files: fileMetaList,
-        totalSize,
-        transferId: activeTransferId
-    }));
+        files: files.map(file => ({
+            name: file.name,
+            size: file.size,
+            relativePath: file.webkitRelativePath || file.name
+        })),
+        totalSize: files.reduce((sum, file) => sum + file.size, 0)
+    });
 
     statusText.innerText = "Waiting for receiver to accept files...";
 
-    const accepted = await waitForQueueAccept();
-
-    if (activeTransferCancelled) {
-        return;
-    }
-
-    if (!accepted) {
-        throw new Error("Transfer rejected");
-    }
-
-    await waitIfPaused();
-
-    if (activeTransferCancelled) {
-        return;
-    }
+    await waitUntil(session, () => session.accepted);
 
     setQueueItemState(item, "Sending");
-    statusText.innerText = "Receiver accepted. Starting transfer...";
 
-    await sendPendingFilesForQueue(item);
-
-    if (activeTransferCancelled) {
-        setQueueItemState(item, "Failed");
-        statusText.innerText = "Transfer cancelled";
-
-        return;
+    for (let i = 0; i < files.length; i++) {
+        await sendSingleFile(session, files[i], i + 1, files.length);
     }
 
-    setQueueItemState(item, "Completed");
+    sendControl(session, { type: "all_complete" });
+    setQueueItemState(item, "Verifying");
+    statusText.innerText = "Waiting for the receiver to verify the files...";
 
-    const remaining = transferQueue.filter(entry => entry.state === "Queued").length;
+    // Only the receiver knows whether the files were saved correctly.
+    await waitUntil(session, () => session.result);
 
-    if (remaining > 0) {
-        statusText.innerText = `Transfer complete. ${remaining} more in queue...`;
-    } else {
-        statusText.innerText = "All queued transfers sent ✓";
+    if (session.result.failed > 0) {
+        throw new Error(
+            `${session.result.failed} of ${files.length} files failed on the other device`
+        );
     }
 }
 
 async function processQueue() {
-    if (isProcessingQueue || activeTransferPaused) return;
+    if (isProcessingQueue || !isChannelOpen()) return;
 
-    const nextItem = transferQueue.find(item => item.state === "Queued");
+    const item = transferQueue.find(entry => entry.state === "Queued");
 
-    if (!nextItem) return;
+    if (!item) return;
 
     isProcessingQueue = true;
 
-    try {
-        await runQueueTransfer(nextItem);
-    } catch (error) {
-        console.error("Queue transfer error:", error);
+    const session = createSession("send", item.id);
 
-        if (activeTransferCancelled) {
-            setQueueItemState(nextItem, "Failed");
-            statusText.innerText = "Transfer cancelled";
-        } else {
-            setQueueItemState(nextItem, "Failed");
-            statusText.innerText = `Transfer failed: ${nextItem.label}`;
+    session.accepted = false;
+    session.result = null;
+    session.sentBytes = 0;
+    session.confirmedBytes = 0;
+    session.fileCards = new Map();
+    sendSession = session;
+    acquireTransferWakeLock();
+
+    try {
+        await runQueueTransfer(session, item);
+
+        const remaining =
+            transferQueue.filter(entry => entry.state === "Queued").length;
+
+        endSession(
+            session,
+            "Completed",
+            remaining > 0
+                ? `Transfer complete. ${remaining} more in queue...`
+                : "All queued transfers sent ✓"
+        );
+    } catch (error) {
+        if (!session.ended) {
+            console.error("Queue transfer error:", error);
+
+            if (!session.result) {
+                sendControl(session, {
+                    type: "transfer_cancelled",
+                    reason: "error"
+                });
+            }
+
+            endSession(session, "Failed", `Transfer failed: ${error.message}`);
         }
     }
 
     isProcessingQueue = false;
-    activeQueueItem = null;
-    activeSenderCard = null;
-    pendingFiles = [];
-    queueAcceptResolver = null;
-    activeTransferCancelled = false;
-    activeTransferId = null;
-    activeTransferPaused = false;
-    resumePauseWaiters();
-    releaseTransferSafety();
-    renderQueueCard();
+    setQueueItemState(item, session.ended.state);
     processQueue();
+}
+
+function isChannelOpen() {
+    return Boolean(dataChannel) && dataChannel.readyState === "open";
 }
 
 function joinTransferRoom(roomId) {
@@ -1140,17 +978,18 @@ function joinTransferRoom(roomId) {
 }
 
 function resetConnection() {
-    if (dataChannel) {
-        dataChannel.close();
-        dataChannel = null;
-    }
+    handleConnectionLost();
 
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
-    }
+    const oldChannel = dataChannel;
+    const oldConnection = peerConnection;
 
+    dataChannel = null;
+    peerConnection = null;
+    connectedPeer = null;
     roomId = null;
+
+    if (oldChannel) oldChannel.close();
+    if (oldConnection) oldConnection.close();
 }
 
 function goOnline() {
@@ -1164,18 +1003,19 @@ function goOnline() {
     localStorage.setItem("landrop_device_name", deviceName);
 
     socket.emit("go-online", {
-        deviceId,
+        deviceKey,
         deviceName
     });
 
-    statusText.innerHTML = "🟢 Online • Searching for nearby devices";
+    if (!isChannelOpen()) {
+        statusText.innerText = "🟢 Online • Searching for nearby devices";
+    }
 }
 
 window.goOnline = goOnline;
 
 socket.on("device-id", (data) => {
     deviceId = data.deviceId;
-    localStorage.setItem("landrop_device_id", deviceId);
 });
 
 socket.on("devices-updated", (devices) => {
@@ -1200,7 +1040,7 @@ socket.on("devices-updated", (devices) => {
 
                     <div>
                         <div class="device-name">
-                            ${device.deviceName}
+                            ${escapeHtml(device.deviceName)}
                         </div>
 
                         <div class="device-status">
@@ -1223,64 +1063,137 @@ socket.on("devices-updated", (devices) => {
         });
 });
 
-function requestConnect(peer) {
-    resetConnection();
+async function requestConnect(peer) {
+    if (isActiveTransferRunning()) {
+        const confirmed = await showModal({
+            title: "Stop Current Transfer?",
+            message: `Connecting to ${peer.deviceName} will stop the transfer in progress.`,
+            confirmText: "Connect",
+            cancelText: "Keep Transfer"
+        });
 
-    selectedPeer = peer;
+        if (!confirmed) return;
+    }
 
+    const request = { deviceId: peer.deviceId, peer };
+
+    outgoingRequest = request;
+    statusText.innerText = "Connection request sent to " + peer.deviceName;
+
+    // The current connection stays open until the other device accepts.
     socket.emit("request-connect", {
         targetDeviceId: peer.deviceId,
-        senderDevice: {
-            deviceId,
-            deviceName,
-            trusted: isTrustedDevice(peer.deviceId)
+        trusted: isTrustedDevice(peer.deviceId)
+    }, ({ delivered }) => {
+        if (!delivered && outgoingRequest === request) {
+            outgoingRequest = null;
+            statusText.innerText = peer.deviceName + " is no longer online.";
         }
     });
-
-    statusText.innerText = "Connection request sent to " + peer.deviceName;
 }
 
 async function acceptIncomingConnection(senderDevice) {
-    selectedPeer = senderDevice;
-    roomId = generateRoomId();
+    resetConnection();
 
-    await joinTransferRoom(roomId);
+    if (outgoingRequest?.deviceId === senderDevice.deviceId) {
+        outgoingRequest = null;
+    }
+
+    const newRoomId = randomId();
+
+    roomId = newRoomId;
+    connectedPeer = senderDevice;
     createPeerConnection();
+    statusText.innerText = "Accepted. Waiting for connection...";
+
+    await joinTransferRoom(newRoomId);
 
     socket.emit("accept-connect", {
         requesterSocketId: senderDevice.socketId,
-        roomId
+        roomId: newRoomId
+    }, ({ delivered }) => {
+        if (!delivered && roomId === newRoomId) {
+            resetConnection();
+            statusText.innerText = senderDevice.deviceName + " is no longer online.";
+        }
     });
+}
 
-    statusText.innerText = "Accepted. Waiting for connection...";
+function declineConnection(senderDevice, busy) {
+    socket.emit("decline-connect", {
+        requesterSocketId: senderDevice.socketId,
+        busy
+    });
+}
+
+function askToConnect(senderDevice, signal) {
+    let message = `${senderDevice.deviceName} wants to connect.`;
+
+    if (isActiveTransferRunning()) {
+        message += " Accepting will stop the transfer in progress.";
+    } else if (isChannelOpen()) {
+        message += ` Accepting will disconnect ${connectedPeer.deviceName}.`;
+    }
+
+    return showModal({
+        title: "Connection Request",
+        message,
+        confirmText: "Accept",
+        cancelText: "Decline",
+        signal
+    });
 }
 
 socket.on("incoming-connect", async (senderDevice) => {
-    resetConnection();
+    if (incomingRequest) {
+        declineConnection(senderDevice, true);
+        return;
+    }
+
+    // Even a trusted device may not replace a connection to another device
+    // without asking.
+    const replacesOther =
+        isChannelOpen() && connectedPeer.deviceId !== senderDevice.deviceId;
 
     const autoAccept =
         senderDevice.trusted === true &&
-        isTrustedDevice(senderDevice.deviceId);
-
-    let accepted = autoAccept;
+        isTrustedDevice(senderDevice.deviceId) &&
+        !replacesOther;
 
     if (!autoAccept) {
-        accepted = await showModal({
-            title: "Connection Request",
-            message: `${senderDevice.deviceName} wants to connect.`,
-            confirmText: "Accept",
-            cancelText: "Decline"
-        });
-    }
+        const request = {
+            deviceId: senderDevice.deviceId,
+            prompt: new AbortController(),
+            answeredElsewhere: false
+        };
 
-    if (!accepted) {
-        statusText.innerText = "Connection request rejected.";
-        return;
+        incomingRequest = request;
+
+        const timer = setTimeout(
+            () => request.prompt.abort(),
+            REQUEST_TIMEOUT_MS
+        );
+        const accepted = await askToConnect(senderDevice, request.prompt.signal);
+
+        clearTimeout(timer);
+        incomingRequest = null;
+
+        if (request.answeredElsewhere) return;
+
+        if (!accepted) {
+            declineConnection(senderDevice, false);
+
+            if (!isChannelOpen()) {
+                statusText.innerText = "Connection request declined.";
+            }
+
+            return;
+        }
     }
 
     await acceptIncomingConnection(senderDevice);
 
-    if (!autoAccept) {
+    if (!autoAccept && !isTrustedDevice(senderDevice.deviceId)) {
         const trust = await showModal({
             title: "Trust Device",
             message: "Trust this device for faster connections next time?",
@@ -1294,48 +1207,77 @@ socket.on("incoming-connect", async (senderDevice) => {
     }
 });
 
+socket.on("connect-declined", ({ deviceId: peerId, busy }) => {
+    if (outgoingRequest?.deviceId !== peerId) return;
+
+    const { deviceName: peerName } = outgoingRequest.peer;
+
+    outgoingRequest = null;
+    statusText.innerText = busy
+        ? `${peerName} is answering another request. Try again soon.`
+        : `${peerName} declined the connection.`;
+});
+
 socket.on("connect-accepted", async (data) => {
+    // Only a device that this one asked may start a connection.
+    if (outgoingRequest?.deviceId !== data.deviceId) return;
+
+    const { peer } = outgoingRequest;
+
+    outgoingRequest = null;
+
+    // Both devices asked each other: this answer settles both requests.
+    if (incomingRequest?.deviceId === data.deviceId) {
+        incomingRequest.answeredElsewhere = true;
+        incomingRequest.prompt.abort();
+    }
+
     resetConnection();
 
     roomId = data.roomId;
-
-    await joinTransferRoom(roomId);
+    connectedPeer = peer;
+    statusText.innerText = "Connecting...";
     createPeerConnection();
 
-    dataChannel = peerConnection.createDataChannel("landrop");
+    const connection = peerConnection;
+
+    await joinTransferRoom(data.roomId);
+
+    if (connection !== peerConnection) return;
+
+    dataChannel = connection.createDataChannel("landrop");
     setupDataChannel();
 
-    const offer = await peerConnection.createOffer();
-    await peerConnection.setLocalDescription(offer);
+    const offer = await connection.createOffer();
+    await connection.setLocalDescription(offer);
 
     socket.emit("signal", {
-        roomId,
+        roomId: data.roomId,
         signal: offer
     });
-
-    statusText.innerText = "Connecting...";
 });
 
-socket.on("signal", async (signal) => {
-    if (!peerConnection) {
-        createPeerConnection();
-    }
+socket.on("signal", async ({ roomId: signalRoomId, signal }) => {
+    // Ignore leftovers from an earlier connection.
+    if (!peerConnection || signalRoomId !== roomId) return;
+
+    const connection = peerConnection;
 
     if (signal.type === "offer") {
-        await peerConnection.setRemoteDescription(signal);
+        await connection.setRemoteDescription(signal);
 
-        const answer = await peerConnection.createAnswer();
-        await peerConnection.setLocalDescription(answer);
+        const answer = await connection.createAnswer();
+        await connection.setLocalDescription(answer);
 
         socket.emit("signal", {
-            roomId,
+            roomId: signalRoomId,
             signal: answer
         });
     } else if (signal.type === "answer") {
-        await peerConnection.setRemoteDescription(signal);
+        await connection.setRemoteDescription(signal);
     } else if (signal.candidate) {
         try {
-            await peerConnection.addIceCandidate(signal);
+            await connection.addIceCandidate(signal);
         } catch (error) {
             console.error("ICE candidate error:", error);
         }
@@ -1343,10 +1285,12 @@ socket.on("signal", async (signal) => {
 });
 
 function createPeerConnection() {
-    peerConnection = new RTCPeerConnection(rtcConfig);
+    const connection = new RTCPeerConnection(rtcConfig);
 
-    peerConnection.onicecandidate = (event) => {
-        if (event.candidate) {
+    peerConnection = connection;
+
+    connection.onicecandidate = (event) => {
+        if (event.candidate && connection === peerConnection) {
             socket.emit("signal", {
                 roomId,
                 signal: event.candidate
@@ -1354,42 +1298,73 @@ function createPeerConnection() {
         }
     };
 
-    peerConnection.onconnectionstatechange = () => {
-        if (!peerConnection) return;
+    connection.onconnectionstatechange = () => {
+        if (connection !== peerConnection) return;
 
-        if (peerConnection.connectionState === "connected") {
-            statusText.innerText = "CONNECTED ✓ Ready to send.";
+        const state = connection.connectionState;
+
+        if (state === "failed" || state === "closed") {
+            if (!handleConnectionLost()) {
+                statusText.innerText = "Connection: " + state;
+            }
+        } else if (state === "disconnected") {
+            setTransferStatus("Connection interrupted. Trying to recover...");
+        } else if (state === "connected") {
+            setTransferStatus(
+                isActiveTransferRunning()
+                    ? "Connection recovered. Transfer continuing..."
+                    : "CONNECTED ✓ Ready to send."
+            );
         } else {
-            statusText.innerText = "Connection: " + peerConnection.connectionState;
+            statusText.innerText = "Connection: " + state;
         }
     };
 
-    peerConnection.ondatachannel = (event) => {
+    connection.ondatachannel = (event) => {
+        if (connection !== peerConnection) return;
+
         dataChannel = event.channel;
         setupDataChannel();
     };
 }
 
 function setupDataChannel() {
-    dataChannel.binaryType = "arraybuffer";
+    const channel = dataChannel;
 
-    dataChannel.onopen = () => {
+    channel.binaryType = "arraybuffer";
+    channel.bufferedAmountLowThreshold = LOW_BUFFERED_BYTES;
+    receiveChain = Promise.resolve();
+
+    channel.onopen = () => {
+        if (channel !== dataChannel) return;
+
         statusText.innerText = "CONNECTED ✓ Ready to send.";
     };
 
-    dataChannel.onmessage = (event) => {
-        receiveData(event.data).catch(error => {
-            console.error("Receive data error:", error);
-        });
+    channel.onbufferedamountlow = () => {
+        if (isSessionRunning(sendSession)) {
+            wakeSession(sendSession);
+        }
     };
 
-    dataChannel.onclose = () => {
-        statusText.innerText = "Data channel closed.";
+    channel.onmessage = (event) => {
+        if (channel !== dataChannel) return;
+
+        receiveData(event.data);
     };
 
-    dataChannel.onerror = (error) => {
+    channel.onclose = () => {
+        if (channel !== dataChannel) return;
+
+        if (!handleConnectionLost()) {
+            statusText.innerText = "Data channel closed.";
+        }
+    };
+
+    channel.onerror = (error) => {
+        if (channel !== dataChannel) return;
+
         console.error("Data channel error:", error);
-        statusText.innerText = "Data channel error.";
     };
 }
 
@@ -1409,13 +1384,13 @@ async function requestFileSend() {
         return;
     }
 
-    const files = selectedFiles.filter(file => file.size > 0);
-    const zipMode = zipModeInput.checked;
-
-    if (files.length === 0) {
-        alert("Selected files are empty");
+    if (!window.crypto?.subtle) {
+        alert("Sending needs a secure page. Open LANDrop over HTTPS or on localhost.");
         return;
     }
+
+    const files = selectedFiles;
+    const zipMode = zipModeInput.checked;
 
     const label = buildQueueLabel(files, zipMode);
 
@@ -1432,15 +1407,22 @@ async function requestFileSend() {
     folderInput.value = "";
     updateSelectedCount();
     renderQueueCard();
-    processQueue();
-
     statusText.innerText = `Added "${label}" to queue`;
+    processQueue();
 }
 
 window.requestFileSend = requestFileSend;
 
-window.addEventListener("load", () => {
-    goOnline();
+// Runs on every connection, so a device comes back after the server restarts
+// or the network drops.
+socket.on("connect", goOnline);
+
+socket.on("disconnect", () => {
+    deviceList.innerHTML = "";
+
+    if (!isChannelOpen()) {
+        statusText.innerText = "Offline. Reconnecting...";
+    }
 });
 
 window.addEventListener("beforeunload", (event) => {
@@ -1471,122 +1453,71 @@ document.addEventListener("visibilitychange", () => {
     acquireTransferWakeLock();
 });
 
-async function sendSingleFile(file, fileNumber, totalFiles) {
-    if (activeTransferCancelled) {
-        return false;
-    }
-
+async function sendSingleFile(session, file, fileNumber, totalFiles) {
     const relativePath = file.webkitRelativePath || file.name;
 
-    await waitIfPaused();
+    await waitUntil(session, () => !session.paused);
 
-    if (activeTransferCancelled) {
-        return false;
-    }
-
-    statusText.innerText = "Preparing verification hash...";
-
-    const sha256 = await calculateSHA256FromFile(file);
-
-    if (activeTransferCancelled) {
-        return false;
-    }
-
-    await waitIfPaused();
-
-    if (activeTransferCancelled) {
-        return false;
-    }
-
-    dataChannel.send(JSON.stringify({
+    sendControl(session, {
         type: "metadata",
         name: file.name,
         relativePath,
         size: file.size,
         fileNumber,
-        totalFiles,
-        sha256
-    }));
-
-    const chunkSize = 16 * 1024;
-    let offset = 0;
-    let lastTime = Date.now();
-    let lastBytes = 0;
+        totalFiles
+    });
 
     updateProgress(0, 0);
-    statusText.innerText = `Sending ${fileNumber}/${totalFiles}: ${relativePath}`;
+    setTransferStatus(`Sending ${fileNumber}/${totalFiles}: ${relativePath}`);
 
     const card = createTransferCard(relativePath, "Sending");
 
-    activeSenderCard = card;
+    addTransferControls(session, card);
+    session.fileCards.set(fileNumber, card);
 
-    addCancelButtonToCard(card, () => {
-        cancelActiveTransfer("user_cancelled");
-    });
-
-    addPauseResumeButtonToCard(card);
-
+    let offset = 0;
     let chunkIndex = 0;
+    let lastTime = Date.now();
+    let lastBytes = 0;
+    let fileDigest = new Uint8Array(32);
 
     while (offset < file.size) {
-        if (activeTransferCancelled) {
-            markCardCancelled(card);
-            activeSenderCard = null;
+        // The second and third conditions keep a slow receiver from having to
+        // hold a large file in memory.
+        await waitUntil(session, () =>
+            !session.paused &&
+            session.channel.bufferedAmount <= MAX_BUFFERED_BYTES &&
+            session.sentBytes - session.confirmedBytes < MAX_UNCONFIRMED_BYTES
+        );
 
-            return false;
-        }
+        const buffer = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+        const chunkDigest = await digestBytes(buffer);
 
-        await waitIfPaused();
+        fileDigest = await extendFileDigest(fileDigest, chunkDigest);
+        assertSessionRunning(session);
 
-        if (activeTransferCancelled) {
-            markCardCancelled(card);
-            activeSenderCard = null;
-
-            return false;
-        }
-
-        const buffer = await file.slice(offset, offset + chunkSize).arrayBuffer();
-        const chunkSha256 = await calculateSHA256FromArrayBuffer(buffer);
-
-        if (activeTransferCancelled) {
-            markCardCancelled(card);
-            activeSenderCard = null;
-
-            return false;
-        }
-
-        dataChannel.send(JSON.stringify({
+        // The description and its bytes are sent together, with no wait between.
+        sendControl(session, {
             type: "chunk_meta",
             fileNumber,
             chunkIndex,
             size: buffer.byteLength,
-            sha256: chunkSha256
-        }));
+            sha256: toHex(chunkDigest)
+        });
+        session.channel.send(buffer);
 
-        while (dataChannel.bufferedAmount > 1024 * 1024) {
-            await waitIfPaused();
-
-            if (activeTransferCancelled) {
-                markCardCancelled(card);
-                activeSenderCard = null;
-
-                return false;
-            }
-
-            await new Promise(resolve => setTimeout(resolve, 20));
-        }
-
-        dataChannel.send(buffer);
         offset += buffer.byteLength;
+        session.sentBytes += buffer.byteLength;
         chunkIndex += 1;
 
         const now = Date.now();
         const elapsed = (now - lastTime) / 1000;
 
-        if (elapsed >= 0.5 || offset >= file.size) {
-            const bytesDiff = offset - lastBytes;
-            const speed = elapsed > 0 ? bytesDiff / elapsed / 1024 / 1024 : 0;
-            const percent = Math.min((offset / file.size) * 100, 100);
+        if (!session.paused && (elapsed >= 0.5 || offset >= file.size)) {
+            const speed = elapsed > 0
+                ? (offset - lastBytes) / elapsed / 1024 / 1024
+                : 0;
+            const percent = (offset / file.size) * 100;
 
             updateProgress(percent, speed);
             updateTransferCard(card, percent, speed);
@@ -1596,39 +1527,44 @@ async function sendSingleFile(file, fileNumber, totalFiles) {
         }
     }
 
-    if (activeTransferCancelled) {
-        markCardCancelled(card);
-        activeSenderCard = null;
-
-        return false;
-    }
-
-    dataChannel.send(JSON.stringify({
+    sendControl(session, {
         type: "file_complete",
-        name: file.name,
-        relativePath
-    }));
+        fileNumber,
+        digest: toHex(fileDigest)
+    });
 
-    markTransferCardComplete(card);
-    activeSenderCard = null;
-
-    return true;
+    // The receiver may already have confirmed a small file.
+    if (session.openCards.has(card) && !session.paused) {
+        setTransferCardSpeedText(card, "Verifying...");
+    }
 }
 
-let receivedBuffers = [];
-let receivedFileName = "received-file";
-let receivedRelativePath = "received-file";
-let receivedFileSize = 0;
-let receivedBytes = 0;
-let receiveLastTime = 0;
-let receiveLastBytes = 0;
-let currentReceiveCard = null;
-let receivedExpectedSha256 = null;
-let fileWriter = null;
-let receiveUsingStream = false;
-let pendingChunkMeta = null;
-let receiveChunkError = false;
-let transferChunkHadError = false;
+function handleFileResult(message) {
+    const session = sendSession;
+
+    if (!isSessionRunning(session) || session.id !== message.transferId) return;
+
+    const card = session.fileCards.get(message.fileNumber);
+
+    if (!card) return;
+
+    if (message.ok) {
+        markTransferCardComplete(card);
+    } else {
+        markTransferCardStopped(card, "Failed ✕");
+    }
+
+    session.openCards.delete(card);
+}
+
+function updateSendSession(message, changes) {
+    const session = sendSession;
+
+    if (!isSessionRunning(session) || session.id !== message.transferId) return;
+
+    Object.assign(session, changes);
+    wakeSession(session);
+}
 
 function getStreamSaveFileName(relativePath) {
     const parts = relativePath.split(/[/\\]/);
@@ -1636,487 +1572,375 @@ function getStreamSaveFileName(relativePath) {
     return parts[parts.length - 1] || relativePath;
 }
 
-async function closeReceiveStream() {
-    if (!fileWriter) return;
+function openReceiveStream(file) {
+    if (!largeFileMode) return;
 
     try {
-        await fileWriter.close();
-    } catch (error) {
-        console.error("Stream close error:", error);
-    }
-
-    fileWriter = null;
-    receiveUsingStream = false;
-}
-
-async function setupReceiveStream(downloadFileName, fileSize) {
-    await closeReceiveStream();
-    receivedBuffers = [];
-
-    if (!largeFileMode) {
-        return false;
-    }
-
-    try {
-        const writableStream = streamSaver.createWriteStream(
-            downloadFileName,
-            { size: fileSize }
-        );
-
-        fileWriter = writableStream.getWriter();
-        receiveUsingStream = true;
-
-        statusText.innerText =
-            "Large-file mode active • Saving directly to disk";
-
-        return true;
+        file.writer = streamSaver
+            .createWriteStream(
+                getStreamSaveFileName(file.relativePath),
+                { size: file.size }
+            )
+            .getWriter();
+        // Failures are reported by the writes themselves.
+        file.writer.closed.catch(() => {});
     } catch (error) {
         console.error("StreamSaver setup error:", error);
-        fileWriter = null;
-        receiveUsingStream = false;
-        receivedBuffers = [];
-
-        return false;
+        file.writer = null;
     }
 }
 
-async function abortReceiveStream() {
-    if (!fileWriter) return;
+function discardReceivedFile(file) {
+    const writer = file.writer;
 
-    try {
-        if (typeof fileWriter.abort === "function") {
-            await fileWriter.abort();
-        } else {
-            await fileWriter.close();
-        }
-    } catch (error) {
-        console.error("Stream abort error:", error);
+    file.failed = true;
+    file.writer = null;
+    file.buffers = [];
+
+    if (writer) {
+        writer.abort().catch(() => {});
     }
-
-    fileWriter = null;
-    receiveUsingStream = false;
 }
 
-async function handleChunkVerificationFailure() {
-    receiveChunkError = true;
-    transferChunkHadError = true;
-    pendingChunkMeta = null;
+function failReceivedFile(session, text, error) {
+    const file = session.file;
 
-    setTransferCardSpeedText(currentReceiveCard, "Corrupted ✕");
-    statusText.innerText = "Chunk verification failed";
+    if (!file || file.failed) return;
 
-    await abortReceiveStream();
-    receivedBuffers = [];
+    console.error("File receive error:", error);
+    discardReceivedFile(file);
+    markTransferCardStopped(file.card, text);
+    session.openCards.delete(file.card);
+    session.failedFiles += 1;
+    setTransferStatus(`${text} ${file.relativePath}`);
 }
 
-async function resetReceiveState() {
-    await closeReceiveStream();
-    receivedBuffers = [];
-    receivedExpectedSha256 = null;
-    receivedBytes = 0;
-    pendingChunkMeta = null;
-    receiveChunkError = false;
-}
-
-async function handleReceivedFileComplete() {
-    if (activeTransferCancelled) {
+async function saveReceivedFile(file) {
+    if (file.writer) {
+        await file.writer.close();
+        file.writer = null;
         return;
     }
 
-    updateProgress(100, 0);
+    const url = URL.createObjectURL(new Blob(file.buffers));
+    const link = document.createElement("a");
 
-    if (currentReceiveCard) {
-        currentReceiveCard.querySelector("progress").value = 100;
-        currentReceiveCard.querySelector(".percent").innerText = "100%";
+    link.href = url;
+    link.download = file.relativePath;
+    link.click();
+
+    // Revoking right away can stop the browser from saving the file.
+    setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
+    file.buffers = [];
+}
+
+function startReceivingFile(session, message) {
+    const relativePath = message.relativePath || message.name;
+    const card = createTransferCard(relativePath, "Receiving");
+    const file = {
+        fileNumber: message.fileNumber,
+        relativePath,
+        size: message.size,
+        card,
+        writer: null,
+        buffers: [],
+        received: 0,
+        digest: new Uint8Array(32),
+        chunkMeta: null,
+        failed: false,
+        lastTime: Date.now(),
+        lastBytes: 0
+    };
+
+    session.file = file;
+    addTransferControls(session, card);
+    openReceiveStream(file);
+    updateProgress(0, 0);
+
+    if (file.writer) {
+        card.classList.add("stream-receive");
     }
 
-    if (receiveChunkError) {
-        setTransferCardSpeedText(currentReceiveCard, "Corrupted ✕");
-        statusText.innerText = "Chunk verification failed";
-        await resetReceiveState();
+    setTransferStatus(
+        `Receiving ${message.fileNumber}/${message.totalFiles}: ${relativePath}`
+    );
+}
 
-        return;
-    }
+async function receiveChunk(session, data) {
+    const file = session.file;
 
-    if (receiveUsingStream && fileWriter) {
+    if (file && !file.failed) {
         try {
-            await fileWriter.close();
-            fileWriter = null;
-            receiveUsingStream = false;
-
-            setTransferCardSpeedText(currentReceiveCard, "Verified chunks ✓");
-            statusText.innerText =
-                "Verified chunks " + receivedRelativePath + " ✓";
+            await storeChunk(session, file, data);
         } catch (error) {
-            console.error("Stream finalize error:", error);
-            setTransferCardSpeedText(currentReceiveCard, "Failed ✕");
-            statusText.innerText = "Failed to save " + receivedRelativePath;
+            if (session.ended) return;
+
+            failReceivedFile(session, "Corrupted ✕", error);
         }
-
-        receivedExpectedSha256 = null;
-        pendingChunkMeta = null;
-
-        return;
     }
 
-    if (currentReceiveCard) {
-        setTransferCardSpeedText(currentReceiveCard, "Verifying...");
+    // Bytes of a failed file count too, or the sender would wait forever.
+    session.processedBytes += data.byteLength;
+
+    if (
+        session.processedBytes - session.confirmedBytes >= CONFIRM_EVERY_BYTES
+    ) {
+        session.confirmedBytes = session.processedBytes;
+        sendControl(session, {
+            type: "transfer_progress",
+            bytes: session.confirmedBytes
+        });
     }
-
-    statusText.innerText = "Verifying " + receivedRelativePath + "...";
-
-    const blob = new Blob(receivedBuffers);
-
-    let verified = true;
-
-    if (receivedExpectedSha256) {
-        const arrayBuffer = await blob.arrayBuffer();
-        const actualHash = await calculateSHA256FromArrayBuffer(arrayBuffer);
-
-        verified =
-            actualHash === receivedExpectedSha256.toLowerCase();
-    }
-
-    if (verified) {
-        const url = URL.createObjectURL(blob);
-
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = receivedRelativePath;
-        a.click();
-
-        URL.revokeObjectURL(url);
-
-        setTransferCardSpeedText(currentReceiveCard, "Verified ✓");
-        statusText.innerText = "Verified " + receivedRelativePath + " ✓";
-    } else {
-        setTransferCardSpeedText(currentReceiveCard, "Corrupted ✕");
-        statusText.innerText = "Corrupted " + receivedRelativePath + " ✕";
-    }
-
-    receivedBuffers = [];
-    receivedExpectedSha256 = null;
 }
 
-async function receiveBinaryChunk(data) {
-    if (activeTransferCancelled || receiveChunkError) {
-        return;
+async function storeChunk(session, file, data) {
+    const meta = file.chunkMeta;
+
+    file.chunkMeta = null;
+
+    if (!meta || data.byteLength !== meta.size) {
+        throw new Error("Chunk does not match its description");
     }
 
-    await waitIfPaused();
+    const chunkDigest = await digestBytes(data);
 
-    if (activeTransferCancelled || receiveChunkError) {
-        return;
-    }
-
-    if (!pendingChunkMeta) {
-        await handleChunkVerificationFailure();
-
-        throw new Error("Binary chunk received without chunk_meta");
-    }
-
-    const chunkMeta = pendingChunkMeta;
-    pendingChunkMeta = null;
-
-    if (data.byteLength !== chunkMeta.size) {
-        await handleChunkVerificationFailure();
-
-        throw new Error("Chunk size mismatch");
-    }
-
-    const chunkHash = await calculateSHA256FromArrayBuffer(data);
-
-    if (chunkHash !== chunkMeta.sha256.toLowerCase()) {
-        await handleChunkVerificationFailure();
-
+    if (toHex(chunkDigest) !== meta.sha256) {
         throw new Error("Chunk SHA-256 mismatch");
     }
 
-    receivedBytes += data.byteLength;
-    transferredBytes += data.byteLength;
+    file.digest = await extendFileDigest(file.digest, chunkDigest);
 
-    if (receiveUsingStream && fileWriter) {
-        await fileWriter.write(new Uint8Array(data));
+    if (session.ended) return;
+
+    if (file.writer) {
+        await file.writer.write(new Uint8Array(data));
     } else {
-        receivedBuffers.push(data);
+        file.buffers.push(data);
     }
 
+    file.received += data.byteLength;
+    session.receivedBytes += data.byteLength;
+    showReceiveProgress(session, file);
+}
+
+function showReceiveProgress(session, file) {
     const now = Date.now();
-    const elapsed = (now - receiveLastTime) / 1000;
+    const elapsed = (now - file.lastTime) / 1000;
 
-    if (elapsed >= 0.5 || receivedBytes >= receivedFileSize) {
-        const bytesDiff = receivedBytes - receiveLastBytes;
-        const speed = elapsed > 0 ? bytesDiff / elapsed / 1024 / 1024 : 0;
-        const percent = Math.min((receivedBytes / receivedFileSize) * 100, 100);
+    if (session.ended || session.paused) return;
+    if (elapsed < 0.5 && file.received < file.size) return;
 
-        const overallPercent =
-            (transferredBytes /
-                totalTransferBytes) * 100;
+    const speed = elapsed > 0
+        ? (file.received - file.lastBytes) / elapsed / 1024 / 1024
+        : 0;
+    const percent = Math.min((file.received / file.size) * 100, 100);
+    const overall = (session.receivedBytes / session.totalBytes) * 100;
 
-        if (summaryCard) {
+    updateProgress(percent, speed);
+    updateTransferCard(file.card, percent, speed);
+    summaryCard.querySelector("#summaryProgress").value = overall;
+    summaryCard.querySelector("#summaryPercent").innerText =
+        overall.toFixed(1) + "%";
+    setSummaryStatus(speed.toFixed(2) + " MB/s");
 
-            summaryCard
-                .querySelector(
-                    "#summaryProgress"
-                )
-                .value =
-                overallPercent;
+    file.lastTime = now;
+    file.lastBytes = file.received;
+}
 
-            summaryCard
-                .querySelector(
-                    "#summaryPercent"
-                )
-                .innerText =
-                overallPercent.toFixed(1)
-                + "%";
+async function finishReceivedFile(session, message) {
+    const file = session.file;
 
-            summaryCard
-                .querySelector(
-                    "#summarySpeed"
-                )
-                .innerText =
-                speed.toFixed(2)
-                + " MB/s";
+    if (!file) return;
+
+    if (!file.failed) {
+        try {
+            if (
+                file.received !== file.size ||
+                toHex(file.digest) !== message.digest
+            ) {
+                throw new Error("File does not match the original");
+            }
+        } catch (error) {
+            failReceivedFile(session, "Corrupted ✕", error);
         }
+    }
 
-        updateProgress(percent, speed);
-        updateTransferCard(currentReceiveCard, percent, speed);
+    if (!file.failed) {
+        try {
+            await saveReceivedFile(file);
 
-        receiveLastTime = now;
-        receiveLastBytes = receivedBytes;
+            if (session.ended) return;
+
+            markTransferCardComplete(file.card, "Verified ✓");
+            session.openCards.delete(file.card);
+            updateProgress(100, 0);
+            setTransferStatus("Verified " + file.relativePath + " ✓");
+        } catch (error) {
+            if (session.ended) return;
+
+            failReceivedFile(session, "Failed to save ✕", error);
+        }
+    }
+
+    session.file = null;
+    sendControl(session, {
+        type: "file_result",
+        fileNumber: file.fileNumber,
+        ok: !file.failed
+    });
+}
+
+function finishReceiving(session) {
+    const failed = session.failedFiles;
+
+    sendControl(session, { type: "transfer_result", failed });
+
+    if (failed > 0) {
+        endSession(session, "Failed", `Transfer finished with ${failed} failed files`);
+        return;
+    }
+
+    summaryCard.classList.remove("transfer-paused");
+    summaryCard.querySelector("#summaryProgress").value = 100;
+    summaryCard.querySelector("#summaryPercent").innerText = "100%";
+    setSummaryStatus("Completed ✓");
+    removeTransferControls(summaryCard);
+    endSession(session, "Completed", "All files received ✓");
+}
+
+async function handleFilesRequest(message) {
+    if (cancelledTransferIds.delete(message.transferId)) return;
+
+    const session = createSession("receive", message.transferId);
+
+    session.accepted = false;
+    session.prompt = new AbortController();
+    session.file = null;
+    session.failedFiles = 0;
+    session.totalBytes = message.totalSize;
+    session.receivedBytes = 0;
+    session.processedBytes = 0;
+    session.confirmedBytes = 0;
+    receiveSession = session;
+
+    createTransferSummary(
+        session,
+        message.files[0]?.relativePath?.split("/")[0] || "Transfer",
+        message.files.length,
+        message.totalSize
+    );
+
+    const fileListText = message.files
+        .slice(0, 20)
+        .map(file => `• ${file.relativePath || file.name} (${formatBytes(file.size)})`)
+        .join("\n");
+
+    const moreText =
+        message.files.length > 20
+            ? `\n...and ${message.files.length - 20} more files`
+            : "";
+
+    const accepted = await showModal({
+        title: "Incoming Transfer",
+        message: "A device wants to send files to you.",
+        details:
+            fileListText +
+            moreText +
+            `\n\nTotal: ${formatBytes(message.totalSize)}`,
+        confirmText: "Accept",
+        cancelText: "Reject",
+        signal: session.prompt.signal
+    });
+
+    if (session.ended) return;
+
+    if (!accepted) {
+        sendControl(session, { type: "files_reject" });
+        endSession(session, "Rejected", "Files rejected.");
+        return;
+    }
+
+    session.accepted = true;
+    acquireTransferWakeLock();
+    statusText.innerText = "Files accepted. Waiting for transfer...";
+    sendControl(session, { type: "files_accept" });
+}
+
+// Messages about a transfer's state act at once, even while file data that
+// arrived earlier is still being written. Returns false for anything else.
+function handleControlMessage(message) {
+    switch (message.type) {
+        case "transfer_cancelled":
+            handlePeerTransferCancelled(message);
+            return true;
+        case "transfer_paused":
+        case "transfer_resumed":
+            handlePeerPauseChange(message);
+            return true;
+        case "files_accept":
+            updateSendSession(message, { accepted: true });
+            return true;
+        case "files_reject":
+            if (findRunningSession(message.transferId) === sendSession) {
+                endSession(sendSession, "Rejected", "Receiver rejected the files.");
+            }
+            return true;
+        case "transfer_progress":
+            updateSendSession(message, { confirmedBytes: message.bytes });
+            return true;
+        case "file_result":
+            handleFileResult(message);
+            return true;
+        case "transfer_result":
+            updateSendSession(message, { result: message });
+            return true;
+        default:
+            return false;
     }
 }
 
-async function receiveData(data) {
-    if (typeof data === "string") {
-        const message = JSON.parse(data);
+function receiveData(data) {
+    const message = typeof data === "string" ? JSON.parse(data) : null;
 
-        if (message.type === "transfer_cancelled") {
-            await handlePeerTransferCancelled(message);
+    if (message && handleControlMessage(message)) return;
 
-            return;
-        }
+    // File data is handled strictly in the order it arrived.
+    receiveChain = receiveChain
+        .then(() => handleTransferData(message, data))
+        .catch(error => console.error("Receive data error:", error));
+}
 
-        if (message.type === "transfer_paused") {
-            handlePeerTransferPaused(message);
-
-            return;
-        }
-
-        if (message.type === "transfer_resumed") {
-            handlePeerTransferResumed(message);
-
-            return;
-        }
-
-        if (message.type === "files_request") {
-            incomingFilesMeta = message.files;
-
-            const rootFolder =
-                message.files[0]
-                    ?.relativePath
-                    ?.split("/")[0]
-                || "Transfer";
-
-            createTransferSummary(
-                rootFolder,
-                message.files.length,
-                message.totalSize
-            );
-
-            totalTransferBytes =
-                message.totalSize;
-
-            transferredBytes = 0;
-            transferChunkHadError = false;
-
-            const fileListText = message.files
-                .slice(0, 20)
-                .map(file => `• ${file.relativePath || file.name} (${formatBytes(file.size)})`)
-                .join("\n");
-
-            const moreText =
-                message.files.length > 20
-                    ? `\n...and ${message.files.length - 20} more files`
-                    : "";
-
-            const details =
-                fileListText +
-                moreText +
-                `\n\nTotal: ${formatBytes(message.totalSize)}`;
-
-            const accepted = await showModal({
-                title: "Incoming Transfer",
-                message: "A device wants to send files to you.",
-                details,
-                confirmText: "Accept",
-                cancelText: "Reject"
-            });
-
-            if (accepted) {
-                if (!activeTransferId) {
-                    beginActiveTransfer(message.transferId || generateTransferId());
-                }
-
-                dataChannel.send(JSON.stringify({
-                    type: "files_accept"
-                }));
-
-                statusText.innerText = "Files accepted. Waiting for transfer...";
-            } else {
-                dataChannel.send(JSON.stringify({
-                    type: "files_reject"
-                }));
-
-                statusText.innerText = "Files rejected.";
-            }
-        }
-
-        if (message.type === "files_accept") {
-            if (queueAcceptResolver) {
-                queueAcceptResolver(true);
-                queueAcceptResolver = null;
-            } else {
-                statusText.innerText = "Receiver accepted. Starting transfer...";
-            }
-        }
-
-        if (message.type === "files_reject") {
-            if (queueAcceptResolver) {
-                queueAcceptResolver(false);
-                queueAcceptResolver = null;
-            }
-
-            pendingFiles = [];
-            statusText.innerText = "Receiver rejected the files.";
-        }
-
-        if (message.type === "chunk_meta") {
-            if (activeTransferCancelled) {
-                return;
-            }
-
-            pendingChunkMeta = message;
-
-            return;
-        }
-
-        if (message.type === "metadata") {
-            if (activeTransferCancelled) {
-                return;
-            }
-            receivedFileName = message.name;
-            receivedRelativePath = message.relativePath || message.name;
-            receivedFileSize = message.size;
-            receivedExpectedSha256 = message.sha256 || null;
-            receivedBytes = 0;
-            receiveLastTime = Date.now();
-            receiveLastBytes = 0;
-            currentReceiveFileIndex = message.fileNumber || 1;
-            pendingChunkMeta = null;
-            receiveChunkError = false;
-
-            const streamFileName = getStreamSaveFileName(receivedRelativePath);
-            const usingStream = await setupReceiveStream(
-                streamFileName,
-                receivedFileSize
-            );
-
-            updateProgress(0, 0);
-
-            if (usingStream) {
-                statusText.innerText =
-                    "Large-file mode active • Saving directly to disk";
-            } else {
-                statusText.innerText =
-                    `Receiving ${message.fileNumber}/${message.totalFiles}: ${receivedRelativePath}`;
-            }
-
-            currentReceiveCard = createTransferCard(receivedRelativePath, "Receiving");
-
-            if (usingStream) {
-                currentReceiveCard.classList.add("stream-receive");
-            }
-
-            addCancelButtonToCard(currentReceiveCard, () => {
-                cancelActiveTransfer("user_cancelled");
-            });
-
-            addPauseResumeButtonToCard(currentReceiveCard);
-        }
-
-        if (message.type === "file_complete") {
-            if (activeTransferCancelled) {
-                await resetReceiveState();
-
-                return;
-            }
-
-            if (receiveChunkError) {
-                pendingChunkMeta = null;
-                await resetReceiveState();
-
-                return;
-            }
-
-            if (pendingChunkMeta || receivedBytes !== receivedFileSize) {
-                await handleChunkVerificationFailure();
-
-                return;
-            }
-
-            handleReceivedFileComplete().catch(async (error) => {
-                console.error("File receive error:", error);
-                setTransferCardSpeedText(currentReceiveCard, "Failed ✕");
-                statusText.innerText = "Failed " + receivedRelativePath;
-                await resetReceiveState();
-            });
-
-            return;
-        }
-
-        if (message.type === "all_complete") {
-            if (activeTransferCancelled) {
-                return;
-            }
-
-            if (transferChunkHadError) {
-                setTransferStatus("Transfer finished with chunk errors");
-
-                if (summaryCard) {
-                    summaryCard.querySelector("#summarySpeed").innerText = "Errors ✕";
-                }
-            } else {
-                setTransferStatus("All files received ✓");
-
-                if (summaryCard) {
-                    summaryCard.querySelector("#summaryProgress").value = 100;
-                    summaryCard.querySelector("#summaryPercent").innerText = "100%";
-                    summaryCard.querySelector("#summarySpeed").innerText = "Completed ✓";
-                }
-            }
-
-            activeTransferId = null;
-            releaseTransferSafety();
-        }
-
+async function handleTransferData(message, data) {
+    if (message?.type === "files_request") {
+        // Not awaited: the prompt must not hold up the queue.
+        handleFilesRequest(message);
         return;
     }
 
-    if (activeTransferCancelled || receiveChunkError) {
+    const session = receiveSession;
+
+    // Leftovers of a cancelled or failed transfer are ignored.
+    if (!isSessionRunning(session) || !session.accepted) return;
+
+    if (!message) {
+        await receiveChunk(session, data);
         return;
     }
 
-    try {
-        await receiveBinaryChunk(data);
-    } catch (error) {
-        console.error("Chunk receive error:", error);
+    if (message.transferId !== session.id) return;
 
-        if (!receiveChunkError) {
-            transferChunkHadError = true;
-            setTransferCardSpeedText(currentReceiveCard, "Corrupted ✕");
-            statusText.innerText = "Chunk verification failed";
-            await resetReceiveState();
-        }
+    switch (message.type) {
+        case "metadata":
+            startReceivingFile(session, message);
+            break;
+        case "chunk_meta":
+            if (session.file) session.file.chunkMeta = message;
+            break;
+        case "file_complete":
+            await finishReceivedFile(session, message);
+            break;
+        case "all_complete":
+            finishReceiving(session);
+            break;
     }
 }

@@ -1,20 +1,81 @@
+import hashlib
+import ipaddress
 import os
 import uuid
+from urllib.parse import urlsplit
 
 from flask import Flask, render_template, request
-from flask_socketio import SocketIO, emit, join_room
+from flask_socketio import SocketIO, emit, join_room, rooms
 
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "landrop")
 
+
+def is_own_page(origin, environ):
+    """Keeps other websites from using a visitor's browser to list devices."""
+    hosts = (environ.get("HTTP_HOST"), environ.get("HTTP_X_FORWARDED_HOST"))
+
+    return bool(origin) and urlsplit(origin).netloc in hosts
+
+
 socketio = SocketIO(
     app,
-    cors_allowed_origins="*",
+    cors_allowed_origins=is_own_page,
     async_mode="threading"
 )
 
 online_devices = {}
+
+
+def is_behind_railway():
+    return "RAILWAY_ENVIRONMENT_NAME" in os.environ
+
+
+def get_network():
+    """Names the network a device is on. Devices only see their own network.
+
+    Devices behind the same router reach a hosted server from one public
+    address. On Railway that address is in X-Real-IP, which Railway's proxy
+    overwrites, so a visitor can't fake it. Anywhere else the header is ignored.
+    """
+    if is_behind_railway():
+        address = request.headers.get("X-Real-IP", "")
+    else:
+        address = request.remote_addr or ""
+
+    try:
+        ip = ipaddress.ip_address(address.strip())
+    except ValueError:
+        # Unknown network: show this device to nobody rather than everybody.
+        return "unknown:" + request.sid
+
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+
+    if not is_behind_railway() and (ip.is_private or ip.is_loopback):
+        return "local"
+
+    if ip.version == 6:
+        # Each device has its own IPv6 address, but a home shares the first half.
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+
+    return str(ip)
+
+
+def find_device(network, **match):
+    for device in online_devices.values():
+        if device["network"] == network and all(
+            device[key] == value for key, value in match.items()
+        ):
+            return device
+
+    return None
+
+
+def transfer_room(room_id):
+    # The prefix stops a page from joining a network's room by its name.
+    return f"transfer:{room_id}"
 
 
 @app.route("/")
@@ -24,90 +85,117 @@ def home():
 
 @socketio.on("go-online")
 def go_online(data):
-    device_id = data.get("deviceId") or str(uuid.uuid4())
-    device_name = data.get("deviceName", "Unknown Device")
+    # The key stays between the device and the server. Others only see the ID made
+    # from it, so they can't pose as a device that someone trusts.
+    device_key = str(data.get("deviceKey") or uuid.uuid4())
+    device_id = hashlib.sha256(device_key.encode()).hexdigest()[:32]
+    device_name = str(data.get("deviceName") or "Unknown Device")[:60]
+    network = get_network()
 
     online_devices[device_id] = {
         "deviceId": device_id,
         "deviceName": device_name,
-        "socketId": request.sid
+        "socketId": request.sid,
+        "network": network
     }
 
+    join_room(f"network:{network}")
     emit("device-id", {"deviceId": device_id})
-    broadcast_devices()
+    broadcast_devices(network)
 
 
 @socketio.on("request-connect")
 def request_connect(data):
-    target_device_id = data["targetDeviceId"]
-    sender_device = data["senderDevice"]
+    network = get_network()
+    sender = find_device(network, socketId=request.sid)
+    target = find_device(network, deviceId=data["targetDeviceId"])
 
-    target = online_devices.get(target_device_id)
-
-    if not target:
-        return
-
-    sender_device["socketId"] = request.sid
+    if not sender or not target:
+        return {"delivered": False}
 
     emit(
         "incoming-connect",
-        sender_device,
+        {
+            "deviceId": sender["deviceId"],
+            "deviceName": sender["deviceName"],
+            "socketId": request.sid,
+            "trusted": data.get("trusted") is True
+        },
         to=target["socketId"]
     )
+
+    return {"delivered": True}
+
+
+def answer_request(event, data, answer):
+    """Sends an answer back to the device that asked to connect."""
+    network = get_network()
+    sender = find_device(network, socketId=request.sid)
+    requester = find_device(network, socketId=data["requesterSocketId"])
+
+    if not sender or not requester:
+        return {"delivered": False}
+
+    emit(
+        event,
+        {"deviceId": sender["deviceId"], **answer},
+        to=requester["socketId"]
+    )
+
+    return {"delivered": True}
 
 
 @socketio.on("accept-connect")
 def accept_connect(data):
-    requester_socket_id = data["requesterSocketId"]
-    room_id = data["roomId"]
+    return answer_request("connect-accepted", data, {"roomId": data["roomId"]})
 
-    emit(
-        "connect-accepted",
-        {"roomId": room_id},
-        to=requester_socket_id
-    )
+
+@socketio.on("decline-connect")
+def decline_connect(data):
+    return answer_request("connect-declined", data, {"busy": data.get("busy") is True})
 
 
 @socketio.on("join-transfer-room")
 def join_transfer_room(data):
-    join_room(data["roomId"])
+    join_room(transfer_room(data["roomId"]))
     return {"joined": True}
 
 
 @socketio.on("signal")
 def signal(data):
+    room = transfer_room(data["roomId"])
+
+    if room not in rooms():
+        return
+
     emit(
         "signal",
-        data["signal"],
-        room=data["roomId"],
+        {"roomId": data["roomId"], "signal": data["signal"]},
+        to=room,
         include_self=False
     )
 
 
 @socketio.on("disconnect")
 def disconnect():
-    disconnected_id = None
-
     for device_id, device in list(online_devices.items()):
         if device["socketId"] == request.sid:
-            disconnected_id = device_id
+            del online_devices[device_id]
+            broadcast_devices(device["network"])
             break
 
-    if disconnected_id:
-        del online_devices[disconnected_id]
-        broadcast_devices()
 
-
-def broadcast_devices():
+def broadcast_devices(network):
     devices = [
         {
             "deviceId": d["deviceId"],
             "deviceName": d["deviceName"]
         }
-        for d in online_devices.values()
+        for d in list(online_devices.values())
+        if d["network"] == network
     ]
 
-    socketio.emit("devices-updated", devices)
+    socketio.emit("devices-updated", devices, to=f"network:{network}")
 
 
 if __name__ == "__main__":
