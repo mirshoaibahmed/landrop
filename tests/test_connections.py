@@ -6,6 +6,7 @@ Run:  python -m pytest tests/test_connections.py
 from playwright.sync_api import expect
 
 from helpers import (
+    STALL_LINK,
     answer,
     connect,
     expect_queue,
@@ -82,13 +83,16 @@ def test_a_request_does_not_interrupt_a_transfer(pair, open_device, make_file):
     other = open_device("Gamma")
     path = make_file("kept.bin", 20_000_000)
 
+    sender.evaluate(STALL_LINK)
     send(sender, receiver, path)
-    wait_until_moving(receiver)
+    # The transfer can't finish while the network is held back.
+    sender.wait_for_function("window.stalled")
     click_connect(other, "Beta")
     expect(receiver.locator(".modal-visible .modal-message")).to_contain_text("stop the transfer")
     answer(receiver, "Decline")
 
     expect(other.locator("#status")).to_have_text("Beta declined the connection.")
+    sender.evaluate("release()")
     expect_queue(sender, "Completed")
     expect_received(receiver, path)
 

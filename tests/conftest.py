@@ -33,6 +33,16 @@ window.streamSaver = {
 };
 """
 
+# Two pages on one computer are faster than Wi-Fi. Reading each piece a little
+# later gives the tests time to act during a transfer.
+WIFI_SPEED = """
+const readBlob = Blob.prototype.arrayBuffer;
+Blob.prototype.arrayBuffer = async function () {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return readBlob.call(this);
+};
+"""
+
 
 @pytest.fixture(scope="session")
 def browser():
@@ -90,6 +100,7 @@ def open_device(browser, server):
                     content_type="text/javascript",
                 ),
             )
+        context.add_init_script(WIFI_SPEED)
         context.add_init_script(
             f"localStorage.setItem('landrop_device_name', {json.dumps(name)})"
         )

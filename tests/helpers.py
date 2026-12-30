@@ -10,8 +10,11 @@ WAIT = 20_000
 
 def answer(page, button):
     modal = page.locator(".modal-overlay.modal-visible")
-    modal.get_by_role("button", name=button, exact=True).click()
-    expect(modal).to_have_count(0)
+    choice = modal.get_by_role("button", name=button, exact=True)
+    answered = choice.element_handle()
+    choice.click()
+    # Only this prompt has to close. The next one may already be showing.
+    answered.wait_for_element_state("hidden")
 
 
 def connect(sender, receiver, name="Beta"):
@@ -53,3 +56,24 @@ def wait_until_moving(page):
     page.wait_for_function(
         "parseFloat(document.querySelector('.transfer-card .percent')?.innerText) > 0"
     )
+
+
+# Keeps back what the sender sends, like a network that has stopped for a moment.
+# It starts once part of a file has gone, so the transfer can't finish first.
+STALL_LINK = """() => {
+    const send = dataChannel.send.bind(dataChannel);
+    const held = [];
+    let passed = 0;
+    window.stalled = false;
+    dataChannel.send = data => {
+        passed += data.byteLength || 0;
+        if (passed > 4 * 1024 * 1024) window.stalled = true;
+        if (window.stalled) held.push(data);
+        else send(data);
+    };
+    window.release = () => {
+        window.stalled = false;
+        dataChannel.send = send;
+        held.splice(0).forEach(data => send(data));
+    };
+}"""

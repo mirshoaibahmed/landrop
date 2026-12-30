@@ -1214,3 +1214,240 @@ progress {
     width: 100%;
     height: auto;
 }
+
+/* =========================
+   Avatars and size limit
+========================= */
+
+.own-device {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-top: 8px;
+}
+
+.own-device input:not([type]) {
+    min-width: 0;
+    margin-top: 0;
+}
+
+.device-icon {
+    flex-shrink: 0;
+}
+
+.avatar-blue { background: linear-gradient(135deg, #2563eb, #60a5fa); }
+.avatar-purple { background: linear-gradient(135deg, #7c3aed, #c084fc); }
+.avatar-green { background: linear-gradient(135deg, #16a34a, #4ade80); }
+.avatar-teal { background: linear-gradient(135deg, #0891b2, #67e8f9); }
+.avatar-orange { background: linear-gradient(135deg, #ea580c, #fdba74); }
+.avatar-pink { background: linear-gradient(135deg, #db2777, #f9a8d4); }
+
+.avatar-choices {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(48px, 1fr));
+    gap: 8px;
+}
+
+.avatar-choices[hidden] {
+    display: none;
+}
+
+#analyticsTitle {
+    outline: none;
+}
+
+#avatarColors {
+    grid-template-columns: repeat(6, 1fr);
+}
+
+.avatar-choices + .avatar-choices {
+    margin-top: 12px;
+}
+
+.avatar-choice {
+    min-height: 48px;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 14px;
+    background-origin: border-box;
+    font-size: 24px;
+    box-shadow: none;
+}
+
+.avatar-choice:not([class*="avatar-choice avatar-"]) {
+    background: rgba(148, 163, 184, 0.14);
+}
+
+#avatarIcons .avatar-choice:first-child {
+    font-size: 13px;
+}
+
+.avatar-choice[aria-pressed="true"] {
+    border-color: #f8fafc;
+}
+
+.size-limit {
+    margin: -12px 0 0;
+    font-size: 14px;
+    color: var(--muted);
+}
+
+.card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+}
+
+/* =========================
+   Transfer analytics
+========================= */
+
+.panel-wide {
+    width: min(calc(100% - 32px), 720px);
+}
+
+.panel-actions {
+    gap: 12px;
+}
+
+.analytics-tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+    gap: 10px;
+    margin: 0;
+}
+
+.analytics-tile {
+    padding: 14px;
+    border-radius: 14px;
+    background: rgba(148, 163, 184, 0.08);
+}
+
+.analytics-tile dt {
+    font-size: 13px;
+    color: var(--muted);
+}
+
+.analytics-tile dd {
+    margin: 6px 0 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.analytics-chart {
+    margin: 26px 0 0;
+}
+
+.analytics-chart figcaption {
+    font-size: 1.05rem;
+    font-weight: 700;
+}
+
+.chart-legend {
+    display: flex;
+    gap: 18px;
+    margin-top: 8px;
+    font-size: 13px;
+    color: #cbd5e1;
+}
+
+.chart-key {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 7px;
+    border-radius: 3px;
+}
+
+.chart-sent { background: #338ced; }
+.chart-received { background: #e76624; }
+
+.chart-plot {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    margin-top: 12px;
+}
+
+.chart-day {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 24px 0 0;
+    border-radius: 10px;
+    background: none;
+    box-shadow: none;
+}
+
+.chart-day:hover,
+.chart-day:focus-visible {
+    transform: none;
+    background: rgba(148, 163, 184, 0.08);
+    box-shadow: none;
+}
+
+.chart-stack {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    height: 120px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.chart-bar {
+    width: 24px;
+    min-height: 3px;
+}
+
+.chart-value + .chart-bar,
+.chart-bar:first-child {
+    border-radius: 4px 4px 0 0;
+}
+
+.chart-value {
+    margin: -22px 0 2px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--text);
+}
+
+.chart-label {
+    padding: 8px 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+}
+
+.panel .chart-detail {
+    min-height: 1.55em;
+    margin: 8px 0 0;
+    font-size: 14px;
+}
+
+.analytics-table {
+    overflow-x: auto;
+}
+
+.analytics-table table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    color: #cbd5e1;
+}
+
+.analytics-table th,
+.analytics-table td {
+    padding: 9px 14px 9px 0;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    text-align: left;
+    white-space: nowrap;
+}
+
+.analytics-table th {
+    font-weight: 500;
+    color: var(--muted);
+}

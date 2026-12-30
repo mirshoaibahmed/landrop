@@ -2,7 +2,13 @@
 // settings.js connects, once everything that answers messages has loaded.
 const socket = io({ autoConnect: false });
 
-const largeFileMode = Boolean(window.streamSaver);
+// In Safari, and without service workers, StreamSaver keeps the whole file in
+// memory. LANDrop's own way of saving needs less there.
+const streamSaverKeepsFiles =
+    /constructor/i.test(window.HTMLElement) ||
+    Boolean(window.safari || window.WebKitPoint) ||
+    !("serviceWorker" in navigator);
+const largeFileMode = Boolean(window.streamSaver) && !streamSaverKeepsFiles;
 
 if (largeFileMode) {
     streamSaver.mitm = "/static/vendor/streamsaver/mitm.html?version=2.0.0";
@@ -11,6 +17,8 @@ if (largeFileMode) {
 let deviceId = null;
 let deviceKey = localStorage.getItem("landrop_device_key");
 let deviceName = localStorage.getItem("landrop_device_name");
+let recentSaves = [];
+let deviceAvatar = localStorage.getItem("landrop_device_avatar") || "";
 let connectedPeer = null;
 let outgoingRequest = null;
 let incomingRequest = null;
@@ -37,11 +45,22 @@ let receiveChain = Promise.resolve();
 let reconnecting = null;
 const cancelledTransferIds = new Set();
 
-const CHUNK_SIZE = 16 * 1024;
+// Browsers hold parts of some files in memory, so larger files are left to the
+// planned LANDrop app.
+const MAX_FILE_BYTES = 1.5 * 1024 * 1024 * 1024;
+const MAX_FILE_TEXT = "1.5 GiB";
+// Without streaming, received data is moved out of the page's memory in blocks.
+const BLOB_PART_BYTES = 16 * 1024 * 1024;
+
+// Large pieces keep up with fast Wi-Fi. Each browser sets its own limit.
+const MAX_CHUNK_BYTES = 256 * 1024;
+const SAFE_CHUNK_BYTES = 64 * 1024;
 const MAX_BUFFERED_BYTES = 1024 * 1024;
 const LOW_BUFFERED_BYTES = 256 * 1024;
 const MAX_UNCONFIRMED_BYTES = 8 * 1024 * 1024;
 const CONFIRM_EVERY_BYTES = 1024 * 1024;
+const LISTED_FILES = 20;
+const DOWNLOADS_PER_SECOND = 8;
 const REQUEST_TIMEOUT_MS = 60 * 1000;
 const RECONNECT_EVERY_MS = 3 * 1000;
 const RECONNECT_ATTEMPT_MS = 10 * 1000;
@@ -152,6 +171,41 @@ function getDeviceIcon(name) {
     return "📡";
 }
 
+// An avatar is saved as "fox-blue". Other devices send theirs, so anything that
+// isn't in these lists is ignored.
+const AVATAR_ICONS = {
+    fox: "🦊", cat: "🐱", dog: "🐶", panda: "🐼", penguin: "🐧", owl: "🦉",
+    frog: "🐸", octopus: "🐙", rocket: "🚀", star: "⭐", leaf: "🍀", game: "🎮"
+};
+const AVATAR_COLORS = ["blue", "purple", "green", "teal", "orange", "pink"];
+
+function parseAvatar(avatar) {
+    const [icon, color] = String(avatar).split("-");
+    const known =
+        Object.hasOwn(AVATAR_ICONS, icon) && AVATAR_COLORS.includes(color);
+
+    return known ? { icon, color } : null;
+}
+
+function createAvatar(avatar, name) {
+    const element = document.createElement("div");
+    const chosen = parseAvatar(avatar);
+
+    element.className =
+        "device-icon " +
+        (chosen ? `avatar-${chosen.color}` : getDeviceClass(name));
+    element.textContent =
+        chosen ? AVATAR_ICONS[chosen.icon] : getDeviceIcon(name);
+
+    return element;
+}
+
+function showOwnAvatar() {
+    document
+        .getElementById("ownAvatar")
+        .replaceChildren(createAvatar(deviceAvatar, deviceName));
+}
+
 if (!deviceName) {
     deviceName = getDefaultDeviceName();
     localStorage.setItem("landrop_device_name", deviceName);
@@ -184,9 +238,9 @@ function escapeHtml(text) {
 
 function formatBytes(bytes) {
     if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(2) + " KB";
-    if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(2) + " MB";
-    return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GB";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(2) + " KiB";
+    if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(2) + " MiB";
+    return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GiB";
 }
 
 function getTrustedDevices() {
@@ -277,7 +331,11 @@ function showModal({
         confirmBtn.className = "modal-primary";
         confirmBtn.textContent = confirmText;
 
-        actions.appendChild(cancelBtn);
+        // Without a second choice, only the main button is shown.
+        if (cancelText) {
+            actions.appendChild(cancelBtn);
+        }
+
         actions.appendChild(confirmBtn);
         card.appendChild(actions);
         overlay.appendChild(card);
@@ -352,7 +410,7 @@ function extendFileDigest(fileDigest, chunkDigest) {
 function updateProgress(percent, speedMbps) {
     progressBar.value = percent;
     progressText.innerText = percent.toFixed(2) + "%";
-    speedText.innerText = speedMbps.toFixed(2) + " MB/s";
+    speedText.innerText = speedMbps.toFixed(2) + " MiB/s";
 }
 
 function createTransferCard(fileName, direction) {
@@ -363,7 +421,7 @@ function createTransferCard(fileName, direction) {
         <h4>${direction}: ${escapeHtml(fileName)}</h4>
         <progress value="0" max="100"></progress>
         <p class="percent">0%</p>
-        <p class="speed">0 MB/s</p>
+        <p class="speed">0 MiB/s</p>
     `;
 
     transferContainer.appendChild(card);
@@ -403,7 +461,7 @@ function createTransferSummary(session, folderName, fileCount, totalSize) {
             </span>
 
             <span id="summarySpeed">
-                0 MB/s
+                0 MiB/s
             </span>
         </div>
 
@@ -437,7 +495,7 @@ function updateTransferCard(card, percent, speedMbps) {
 
     card.querySelector("progress").value = percent;
     card.querySelector(".percent").innerText = percent.toFixed(2) + "%";
-    card.querySelector(".speed").innerText = speedMbps.toFixed(2) + " MB/s";
+    card.querySelector(".speed").innerText = speedMbps.toFixed(2) + " MiB/s";
 }
 
 function setTransferCardSpeedText(card, text) {
@@ -475,13 +533,33 @@ function createSession(direction, id) {
         direction,
         id,
         peerId: connectedPeer?.deviceId,
+        peerName: connectedPeer?.deviceName,
+        startedAt: null,
+        activeSince: null,
+        activeMs: 0,
         channel: dataChannel,
         online: true,
         paused: false,
+        pauseVersion: 0,
+        allSent: false,
+        cancelRequested: false,
+        committed: false,
         ended: null,
         waiters: [],
         openCards: new Set()
     };
+}
+
+// Counts the time a transfer was really moving, without pauses and breaks.
+function setTransferActive(session, active) {
+    if (!session.accepted) return;
+
+    if (session.activeSince !== null) {
+        session.activeMs += Date.now() - session.activeSince;
+    }
+
+    session.startedAt ??= Date.now();
+    session.activeSince = active ? Date.now() : null;
 }
 
 function isSessionRunning(session) {
@@ -529,6 +607,7 @@ function sendControl(session, message) {
 function endSession(session, state, message) {
     if (!isSessionRunning(session)) return;
 
+    setTransferActive(session, false);
     session.ended = { state, message };
     session.paused = false;
 
@@ -547,6 +626,7 @@ function endSession(session, state, message) {
 
     session.openCards.clear();
     statusText.innerText = message;
+    recordTransfer(session);
     wakeSession(session);
 
     if (!isActiveTransferRunning()) {
@@ -554,13 +634,29 @@ function endSession(session, state, message) {
     }
 }
 
-function cancelTransfer(session) {
-    if (!isSessionRunning(session)) return;
-
+function sendCancel(session) {
     sendControl(session, {
         type: "transfer_cancelled",
         reason: "user_cancelled"
     });
+}
+
+function cancelTransfer(session) {
+    // A receiver that is saving the last file can't cancel any more.
+    if (!isSessionRunning(session) || session.committed) return;
+    if (session.cancelRequested) return;
+
+    sendCancel(session);
+
+    // Once everything is sent, the receiver may already have saved it. Only
+    // its answer tells whether the transfer was cancelled or completed.
+    if (session.allSent) {
+        session.cancelRequested = true;
+        session.openCards.forEach(removeTransferControls);
+        setTransferStatus("Cancelling. Waiting for the other device...");
+        return;
+    }
+
     endSession(session, "Cancelled", "Transfer cancelled");
 }
 
@@ -573,11 +669,24 @@ function handlePeerTransferCancelled(message) {
         return;
     }
 
+    // Too late to cancel: the files are being saved, and the result follows.
+    if (session.committed) return;
+
     if (message.reason === "error") {
         endSession(session, "Failed", "Transfer failed on the other device");
-    } else {
-        endSession(session, "Cancelled", "Transfer cancelled by peer");
+        return;
     }
+
+    // The sender may be waiting to hear that nothing was saved.
+    if (session.direction === "receive") {
+        sendCancel(session);
+    }
+
+    endSession(
+        session,
+        "Cancelled",
+        session.cancelRequested ? "Transfer cancelled" : "Transfer cancelled by peer"
+    );
 }
 
 // Queued files were meant for this device, so they must not be sent to
@@ -660,6 +769,7 @@ function setTransferStatus(message) {
 
 function applyPauseState(session, paused, message) {
     session.paused = paused;
+    setTransferActive(session, !paused && session.online);
 
     const cards = [...session.openCards];
 
@@ -691,8 +801,10 @@ function togglePause(session) {
 
     const paused = !session.paused;
 
+    session.pauseVersion += 1;
     sendControl(session, {
-        type: paused ? "transfer_paused" : "transfer_resumed"
+        type: paused ? "transfer_paused" : "transfer_resumed",
+        version: session.pauseVersion
     });
     applyPauseState(
         session,
@@ -707,6 +819,14 @@ function handlePeerPauseChange(message) {
 
     if (!session) return;
 
+    // Both devices may press their buttons before hearing from each other.
+    // The newer choice wins, and pausing wins a tie, so that they agree.
+    const older = message.version < session.pauseVersion;
+    const lostTie = message.version === session.pauseVersion && !paused;
+
+    if (older || lostTie) return;
+
+    session.pauseVersion = message.version;
     applyPauseState(
         session,
         paused,
@@ -864,15 +984,17 @@ async function prepareQueueFiles(session, item) {
         return item.files;
     }
 
+    const total = item.files.reduce((sum, file) => sum + file.size, 0);
+    let read = 0;
+
     statusText.innerText = "Building ZIP...";
 
-    const zip = new JSZip();
-
-    for (const file of item.files) {
-        zip.file(file.webkitRelativePath || file.name, file);
-    }
-
-    const blob = await zip.generateAsync({ type: "blob" });
+    const blob = await createZip(item.files, bytes => {
+        assertSessionRunning(session);
+        read += bytes;
+        statusText.innerText =
+            `Building ZIP... ${Math.floor((read / total) * 100)}%`;
+    });
 
     assertSessionRunning(session);
 
@@ -886,19 +1008,29 @@ async function runQueueTransfer(session, item) {
 
     const files = await prepareQueueFiles(session, item);
 
+    session.fileCount = files.length;
+    session.totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+
+    // Only the files the prompt shows: a full list of a large folder would be
+    // too long for one message.
     sendData(session, {
         type: "files_request",
-        files: files.map(file => ({
+        files: files.slice(0, LISTED_FILES).map(file => ({
             name: file.name,
             size: file.size,
             relativePath: file.webkitRelativePath || file.name
         })),
-        totalSize: files.reduce((sum, file) => sum + file.size, 0)
+        fileCount: files.length,
+        totalSize: session.totalBytes
     });
 
     statusText.innerText = "Waiting for receiver to accept files...";
 
     await waitUntil(session, () => session.accepted);
+
+    if (session.activeSince === null && !session.paused) {
+        setTransferActive(session, true);
+    }
 
     setQueueItemState(item, "Sending");
 
@@ -907,6 +1039,7 @@ async function runQueueTransfer(session, item) {
     }
 
     sendData(session, { type: "all_complete" });
+    session.allSent = true;
     setQueueItemState(item, "Verifying");
     statusText.innerText = "Waiting for the receiver to verify the files...";
 
@@ -950,7 +1083,9 @@ async function processQueue() {
         endSession(
             session,
             "Completed",
-            remaining > 0
+            session.cancelRequested
+                ? "Too late to cancel. The other device had already saved the files."
+                : remaining > 0
                 ? `Transfer complete. ${remaining} more in queue...`
                 : "All queued transfers sent ✓"
         );
@@ -1018,6 +1153,7 @@ function closeConnection() {
 
     [sendSession, receiveSession].filter(isSessionRunning).forEach(session => {
         session.online = false;
+        setTransferActive(session, false);
     });
 
     dataChannel = null;
@@ -1119,6 +1255,7 @@ function describeSession(session) {
         id: session.id,
         ended: session.ended?.state || null,
         paused: session.paused,
+        pauseVersion: session.pauseVersion,
         accepted: session.accepted,
         handled: session.handled,
         bytes: session.processedBytes,
@@ -1174,7 +1311,7 @@ function resumeReceiving(session, channel, peer) {
 
     session.channel = channel;
     session.online = true;
-    showResumed(session, peer.paused);
+    showResumed(session, peer);
 }
 
 function resumeSending(session, channel, peer) {
@@ -1204,7 +1341,11 @@ function resumeSending(session, channel, peer) {
     session.channel = channel;
     session.online = true;
     session.unconfirmed.forEach(data => channel.send(data));
-    showResumed(session, known && peer.paused);
+
+    if (session.cancelRequested) {
+        sendCancel(session);
+    }
+    showResumed(session, known ? peer : null);
 }
 
 function confirmFiles(session, peer) {
@@ -1213,12 +1354,17 @@ function confirmFiles(session, peer) {
     }
 }
 
-function showResumed(session, peerPaused) {
-    if (session.paused || peerPaused) {
+function showResumed(session, peer) {
+    // A pause or resume may have been lost together with the old connection.
+    session.pauseVersion =
+        Math.max(session.pauseVersion, peer?.pauseVersion || 0);
+
+    if (session.paused || peer?.paused) {
         applyPauseState(session, true, "Reconnected. Transfer is paused.");
         return;
     }
 
+    setTransferActive(session, true);
     session.openCards.forEach(card =>
         setTransferCardSpeedText(card, "Resuming...")
     );
@@ -1242,8 +1388,10 @@ function goOnline() {
 
     socket.emit("go-online", {
         deviceKey,
-        deviceName
+        deviceName,
+        avatar: deviceAvatar
     });
+    showOwnAvatar();
 
     if (!isChannelOpen() && !reconnecting) {
         statusText.innerText = "🟢 Online • Searching for nearby devices";
@@ -1269,7 +1417,6 @@ function renderDevices() {
         .filter(device => device.deviceId !== deviceId)
         .forEach(device => {
             const li = document.createElement("li");
-            const deviceClass = getDeviceClass(device.deviceName);
             const trusted = isTrustedDevice(device.deviceId);
             const statusLabel = trusted ? "Trusted ✓" : "Online now";
             const connectLabel = trusted ? "Quick Connect" : "Connect";
@@ -1278,10 +1425,6 @@ function renderDevices() {
 
             li.innerHTML = `
                 <div class="device-left">
-                    <div class="device-icon ${deviceClass}">
-                        ${getDeviceIcon(device.deviceName)}
-                    </div>
-
                     <div>
                         <div class="device-name">
                             ${escapeHtml(device.deviceName)}
@@ -1298,6 +1441,10 @@ function renderDevices() {
                     ${connectLabel}
                 </button>
             `;
+
+            li.querySelector(".device-left").prepend(
+                createAvatar(device.avatar, device.deviceName)
+            );
 
             li.querySelector(".connect-btn").onclick = () => {
                 requestConnect(device);
@@ -1707,6 +1854,49 @@ function setupDataChannel() {
     };
 }
 
+// Returns the files to send. An empty list means that nothing should be sent.
+async function leaveOutLargeFiles(files, zipMode) {
+    const tooLarge = files.filter(file => file.size > MAX_FILE_BYTES);
+    // The ZIP is one file on the other device, so the limit is for all of it.
+    const zipTooLarge = zipMode && tooLarge.length === 0 &&
+        (files.length > ZIP_MAX_FILES || getZipSize(files) > MAX_FILE_BYTES);
+
+    if (tooLarge.length === 0 && !zipTooLarge) {
+        return files;
+    }
+
+    if (zipTooLarge) {
+        await showModal({
+            title: "ZIP Is Too Large",
+            message:
+                `A ZIP can be up to ${MAX_FILE_TEXT} and hold ${ZIP_MAX_FILES} files. ` +
+                "Turn off ZIP mode to send these files one by one.",
+            confirmText: "OK",
+            cancelText: null
+        });
+
+        return [];
+    }
+
+    const others = files.filter(file => file.size <= MAX_FILE_BYTES);
+    const sendOthers = await showModal({
+        title: `Files Over ${MAX_FILE_TEXT}`,
+        message:
+            `The browser version sends files up to ${MAX_FILE_TEXT} each. ` +
+            "Larger files will need the LANDrop app, which is planned.",
+        details: tooLarge
+            .slice(0, LISTED_FILES)
+            .map(file => `• ${file.name} (${formatBytes(file.size)})`)
+            .join("\n"),
+        confirmText: others.length > 0 ? "Send the Others" : "OK",
+        cancelText: others.length > 0 ? "Cancel" : null
+    });
+
+    return sendOthers && others.length > 0
+        ? leaveOutLargeFiles(others, zipMode)
+        : [];
+}
+
 async function requestFileSend() {
     const selectedFiles = [
         ...Array.from(fileInput.files),
@@ -1728,8 +1918,16 @@ async function requestFileSend() {
         return;
     }
 
-    const files = selectedFiles;
     const zipMode = zipModeInput.checked;
+    const files = await leaveOutLargeFiles(selectedFiles, zipMode);
+
+    if (files.length === 0) return;
+
+    // The connection may have closed while the question was open.
+    if (!isChannelOpen()) {
+        alert("Not connected to another device");
+        return;
+    }
 
     const label = buildQueueLabel(files, zipMode);
 
@@ -1793,6 +1991,13 @@ document.addEventListener("visibilitychange", () => {
     acquireTransferWakeLock();
 });
 
+function getChunkSize() {
+    return Math.min(
+        MAX_CHUNK_BYTES,
+        peerConnection?.sctp?.maxMessageSize || SAFE_CHUNK_BYTES
+    );
+}
+
 async function sendSingleFile(session, file, fileNumber, totalFiles) {
     const relativePath = file.webkitRelativePath || file.name;
 
@@ -1831,7 +2036,9 @@ async function sendSingleFile(session, file, fileNumber, totalFiles) {
             session.sentBytes - session.confirmedBytes < MAX_UNCONFIRMED_BYTES
         );
 
-        const buffer = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+        const buffer = await file
+            .slice(offset, offset + getChunkSize())
+            .arrayBuffer();
         const chunkDigest = await digestBytes(buffer);
 
         fileDigest = await extendFileDigest(fileDigest, chunkDigest);
@@ -1941,6 +2148,7 @@ function discardReceivedFile(file) {
 
     file.failed = true;
     file.writer = null;
+    file.parts = [];
     file.buffers = [];
 
     if (writer) {
@@ -1961,6 +2169,18 @@ function failReceivedFile(session, text, error) {
     setTransferStatus(`${text} ${file.relativePath}`);
 }
 
+// Chromium drops downloads without an error when a page starts more than 10 of
+// them within a second.
+async function waitForDownloadSlot() {
+    const wait = (recentSaves.at(-DOWNLOADS_PER_SECOND) || 0) + 1100 - Date.now();
+
+    if (wait > 0) {
+        await new Promise(resolve => setTimeout(resolve, wait));
+    }
+
+    recentSaves = [...recentSaves, Date.now()].slice(-DOWNLOADS_PER_SECOND);
+}
+
 async function saveReceivedFile(file) {
     if (file.writer) {
         await file.writer.close();
@@ -1968,7 +2188,9 @@ async function saveReceivedFile(file) {
         return;
     }
 
-    const url = URL.createObjectURL(new Blob(file.buffers));
+    await waitForDownloadSlot();
+
+    const url = URL.createObjectURL(new Blob([...file.parts, ...file.buffers]));
     const link = document.createElement("a");
 
     link.href = url;
@@ -1977,6 +2199,7 @@ async function saveReceivedFile(file) {
 
     // Revoking right away can stop the browser from saving the file.
     setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
+    file.parts = [];
     file.buffers = [];
 }
 
@@ -1990,6 +2213,8 @@ function startReceivingFile(session, message) {
         card,
         writer: null,
         buffers: [],
+        parts: [],
+        buffered: 0,
         received: 0,
         digest: new Uint8Array(32),
         chunkMeta: null,
@@ -2049,6 +2274,10 @@ async function storeChunk(session, file, data) {
         throw new Error("Chunk does not match its description");
     }
 
+    if (file.received + data.byteLength > file.size) {
+        throw new Error("More data than the file's size");
+    }
+
     const chunkDigest = await digestBytes(data);
 
     if (toHex(chunkDigest) !== meta.sha256) {
@@ -2063,6 +2292,13 @@ async function storeChunk(session, file, data) {
         await file.writer.write(new Uint8Array(data));
     } else {
         file.buffers.push(data);
+        file.buffered += data.byteLength;
+
+        if (file.buffered >= BLOB_PART_BYTES) {
+            file.parts.push(new Blob(file.buffers));
+            file.buffers = [];
+            file.buffered = 0;
+        }
     }
 
     file.received += data.byteLength;
@@ -2088,7 +2324,7 @@ function showReceiveProgress(session, file) {
     summaryCard.querySelector("#summaryProgress").value = overall;
     summaryCard.querySelector("#summaryPercent").innerText =
         overall.toFixed(1) + "%";
-    setSummaryStatus(speed.toFixed(2) + " MB/s");
+    setSummaryStatus(speed.toFixed(2) + " MiB/s");
 
     file.lastTime = now;
     file.lastBytes = file.received;
@@ -2113,6 +2349,13 @@ async function finishReceivedFile(session, message) {
     }
 
     if (!file.failed) {
+        // From here on the last file is saved, whatever the sender does.
+        if (file.fileNumber === session.fileCount) {
+            session.committed = true;
+            session.openCards.forEach(removeTransferControls);
+            removeTransferControls(summaryCard);
+        }
+
         try {
             await saveReceivedFile(file);
 
@@ -2161,6 +2404,32 @@ function finishReceiving(session) {
 async function handleFilesRequest(message) {
     if (cancelledTransferIds.delete(message.transferId)) return;
 
+    // These come from the other device and are shown on the page, so anything
+    // but a number is ignored.
+    if (
+        !Number.isSafeInteger(message.fileCount) ||
+        !Number.isSafeInteger(message.totalSize)
+    ) {
+        return;
+    }
+
+    if (
+        !Array.isArray(message.files) ||
+        !message.files.every(file => Number.isSafeInteger(file?.size))
+    ) {
+        return;
+    }
+
+    // The sender checks this too, but its page could be changed or out of date.
+    if (message.files.some(file => file.size > MAX_FILE_BYTES)) {
+        dataChannel.send(JSON.stringify({
+            type: "files_reject",
+            transferId: message.transferId
+        }));
+        setTransferStatus(`Refused a file over ${MAX_FILE_TEXT}.`);
+        return;
+    }
+
     const session = createSession("receive", message.transferId);
 
     session.accepted = false;
@@ -2170,6 +2439,7 @@ async function handleFilesRequest(message) {
     session.finishedFiles = 0;
     session.result = null;
     session.handled = 1;
+    session.fileCount = message.fileCount;
     session.totalBytes = message.totalSize;
     session.receivedBytes = 0;
     session.processedBytes = 0;
@@ -2179,18 +2449,17 @@ async function handleFilesRequest(message) {
     createTransferSummary(
         session,
         message.files[0]?.relativePath?.split("/")[0] || "Transfer",
-        message.files.length,
+        message.fileCount,
         message.totalSize
     );
 
     const fileListText = message.files
-        .slice(0, 20)
         .map(file => `• ${file.relativePath || file.name} (${formatBytes(file.size)})`)
         .join("\n");
 
     const moreText =
-        message.files.length > 20
-            ? `\n...and ${message.files.length - 20} more files`
+        message.fileCount > message.files.length
+            ? `\n...and ${message.fileCount - message.files.length} more files`
             : "";
 
     const accepted = await showModal({
@@ -2214,6 +2483,7 @@ async function handleFilesRequest(message) {
     }
 
     session.accepted = true;
+    setTransferActive(session, session.online);
     acquireTransferWakeLock();
     statusText.innerText = "Files accepted. Waiting for transfer...";
     sendControl(session, { type: "files_accept" });
@@ -2303,6 +2573,17 @@ async function handleFileMessage(session, message, data) {
 
     switch (message.type) {
         case "metadata":
+            // The request lists only some of the files, so each one is checked.
+            if (
+                !Number.isSafeInteger(message.size) ||
+                message.size < 0 ||
+                message.size > MAX_FILE_BYTES
+            ) {
+                sendControl(session, { type: "transfer_cancelled", reason: "error" });
+                endSession(session, "Failed", `Refused a file over ${MAX_FILE_TEXT}.`);
+                break;
+            }
+
             startReceivingFile(session, message);
             break;
         case "chunk_meta":

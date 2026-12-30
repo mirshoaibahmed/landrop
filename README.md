@@ -4,7 +4,7 @@ Fast, private peer-to-peer file transfer across devices on the same network.
 
 LANDrop is a side project built to explore modern browser-based file transfer using WebRTC, with a focus on speed, privacy, reliability, and a clean user experience. It allows devices on the same network to discover each other and transfer files directly without uploading data to the cloud.
 
-> No cloud. No accounts. No limits.
+> No cloud. No accounts.
 
 ---
 
@@ -29,7 +29,7 @@ LANDrop is a side project built to explore modern browser-based file transfer us
 
 * Chunk-level SHA-256 verification
 * Whole-file verification, built from the chunk hashes
-* Large file streaming support
+* Files up to 1.5 GiB each
 * Transfer queue management
 * Pause and resume transfers
 * Active transfer cancellation
@@ -40,9 +40,11 @@ LANDrop is a side project built to explore modern browser-based file transfer us
 * Modern responsive interface
 * Mobile-friendly design
 * Installable as an app
-* Settings for the device name and trusted devices
+* Settings for the device name, avatar and trusted devices
+* Device avatars
 * Transfer progress tracking
 * Real-time transfer speed monitoring
+* Transfer analytics with totals, speeds and recent transfers
 * Premium connection and transfer dialogs
 
 ### Privacy
@@ -51,6 +53,7 @@ LANDrop is a side project built to explore modern browser-based file transfer us
 * No cloud storage
 * No account required
 * Files only travel over the local network
+* Transfer history stays in the browser
 * All libraries are served by LANDrop itself
 
 ---
@@ -76,7 +79,6 @@ LANDrop is a side project built to explore modern browser-based file transfer us
 
 ### Storage & Utilities
 
-* JSZip
 * StreamSaver.js
 * qrcode-generator
 
@@ -88,14 +90,12 @@ LANDrop is currently under active development.
 
 ### Known Limits
 
+* A file can be up to 1.5 GiB (1,610,612,736 bytes) in the browser, and so can a whole ZIP. Both devices check this. Larger files are planned for the native apps.
+* The network sets the speed. Files are sent as fast as the Wi-Fi and the two devices allow.
 * An interrupted transfer continues only while both pages stay open. A reloaded or closed page has to start again.
 * LANDrop has been tested in Chromium. Safari, Firefox and phones still need testing.
-* ZIP mode builds the archive in memory, so it is not suited to very large folders.
-
-### Planned
-
-* Device Avatars
-* Enhanced Transfer Analytics
+* Safari, iPhone and iPad can't write a download to disk as it arrives, so the browser holds the whole file until it is saved. Large files may fail on phones.
+* ZIP mode reads every file once before sending, to build the archive.
 
 ---
 
@@ -103,11 +103,11 @@ LANDrop is currently under active development.
 
 ### LANDrop for Android
 
-Native Android application currently planned.
+Native Android application currently planned, including files over 1.5 GiB.
 
 ### LANDrop for iOS
 
-Native iPhone and iPad application currently planned.
+Native iPhone and iPad application currently planned, including files over 1.5 GiB.
 
 ### Official Website
 
@@ -121,7 +121,6 @@ Most file transfer solutions either:
 
 * Require cloud uploads
 * Require user accounts
-* Limit transfer sizes
 * Depend on external servers
 
 LANDrop aims to provide a simple alternative:
@@ -204,7 +203,19 @@ python -m pytest tests
 
 ## Screenshots
 
-Screenshots and demos will be added soon.
+### Sending a File
+
+![Sending a video to another device](docs/screenshots/transfer.png)
+
+### Transfer Analytics
+
+Shown with sample data.
+
+![Totals, a chart of the last 7 days and recent transfers](docs/screenshots/analytics.png)
+
+### On a Phone
+
+<img src="docs/screenshots/phone.png" width="300" alt="LANDrop on a phone screen"> <img src="docs/screenshots/settings.png" width="300" alt="Choosing an avatar in the settings">
 
 ---
 

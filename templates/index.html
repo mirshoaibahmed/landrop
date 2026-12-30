@@ -31,7 +31,7 @@
             <h1>Transfer Files Instantly With LAN DROP</h1>
 
             <p class="hero-subtitle">
-                No cloud. No accounts. No limits.
+                No cloud. No accounts.
             </p>
 
             <p class="hero-description">
@@ -46,12 +46,16 @@
             <div class="card">
                 <h2>Your Device</h2>
 
-                <label>Device Name</label>
+                <label for="deviceNameInput">Device Name</label>
 
-                <input
-                    id="deviceNameInput"
-                    placeholder="My Device"
-                    readonly>
+                <div class="own-device">
+                    <div id="ownAvatar"></div>
+
+                    <input
+                        id="deviceNameInput"
+                        placeholder="My Device"
+                        readonly>
+                </div>
 
                 <div class="section-action">
                     <button onclick="goOnline()">
@@ -81,6 +85,8 @@
 
             <div class="card full">
                 <h2>Send Files</h2>
+
+                <p class="size-limit">Up to 1.5 GiB per file.</p>
 
                 <div class="file-picker-grid">
 
@@ -149,14 +155,20 @@
 
                         <span>
                             Speed:
-                            <span id="speedText">0 MB/s</span>
+                            <span id="speedText">0 MiB/s</span>
                         </span>
                     </div>
                 </div>
             </div>
 
             <div class="card full">
-                <h2>Transfers</h2>
+                <div class="card-header">
+                    <h2>Transfers</h2>
+
+                    <button type="button" class="button-secondary" id="openAnalytics">
+                        Analytics
+                    </button>
+                </div>
 
                 <div id="queueContainer"></div>
 
@@ -190,6 +202,10 @@
             </div>
         </form>
 
+        <h3>Avatar</h3>
+        <div class="avatar-choices" id="avatarIcons" role="group" aria-label="Avatar picture"></div>
+        <div class="avatar-choices" id="avatarColors" role="group" aria-label="Avatar color"></div>
+
         <h3>Trusted devices</h3>
         <ul class="trusted-list" id="trustedList"></ul>
 
@@ -217,11 +233,23 @@
         </form>
     </dialog>
 
+    <dialog class="panel panel-wide" id="analyticsDialog" aria-labelledby="analyticsTitle">
+        <h2 id="analyticsTitle" tabindex="-1" autofocus>Transfer Analytics</h2>
+        <p>Only this device keeps these numbers. They are never uploaded.</p>
+        <div id="analyticsContent"></div>
+
+        <form method="dialog" class="panel-actions">
+            <button type="button" class="button-secondary" id="clearAnalytics">Clear History</button>
+            <button class="button-secondary">Close</button>
+        </form>
+    </dialog>
+
     <script src="/static/vendor/socket.io.min.js"></script>
-    <script src="/static/vendor/jszip.min.js"></script>
+    <script src="/static/zip.js"></script>
     <script src="/static/vendor/streamsaver/StreamSaver.js"></script>
     <script src="/static/vendor/qrcode.js"></script>
     <script src="/static/app.js"></script>
+    <script src="/static/analytics.js"></script>
     <script src="/static/settings.js"></script>
 </body>
 </html>

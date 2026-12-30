@@ -98,11 +98,13 @@ def go_online(data):
     device_key = str(data.get("deviceKey") or uuid.uuid4())
     device_id = hashlib.sha256(device_key.encode()).hexdigest()[:32]
     device_name = str(data.get("deviceName") or "Unknown Device")[:60]
+    avatar = str(data.get("avatar") or "")[:32]
     network = get_network()
 
     online_devices[device_id] = {
         "deviceId": device_id,
         "deviceName": device_name,
+        "avatar": avatar,
         "socketId": request.sid,
         "network": network
     }
@@ -199,7 +201,8 @@ def broadcast_devices(network):
     devices = [
         {
             "deviceId": d["deviceId"],
-            "deviceName": d["deviceName"]
+            "deviceName": d["deviceName"],
+            "avatar": d["avatar"]
         }
         for d in list(online_devices.values())
         if d["network"] == network

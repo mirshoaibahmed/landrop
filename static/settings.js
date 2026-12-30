@@ -4,6 +4,8 @@ const PAIRING_WAIT_MS = 10 * 1000;
 
 const settingsDialog = document.getElementById("settingsDialog");
 const newDeviceName = document.getElementById("newDeviceName");
+const avatarIcons = document.getElementById("avatarIcons");
+const avatarColors = document.getElementById("avatarColors");
 const trustedList = document.getElementById("trustedList");
 const installHint = document.getElementById("installHint");
 const installButton = document.getElementById("installButton");
@@ -15,9 +17,60 @@ let installPrompt = null;
 
 function openSettings() {
     newDeviceName.value = deviceName;
+    renderAvatarChoices();
     renderTrustedDevices();
     renderInstallOption();
     settingsDialog.showModal();
+}
+
+function chooseAvatar(avatar) {
+    deviceAvatar = avatar;
+    localStorage.setItem("landrop_device_avatar", avatar);
+    goOnline();
+    renderAvatarChoices();
+}
+
+function createChoice(label, selected, onChoose) {
+    const button = document.createElement("button");
+
+    button.type = "button";
+    button.className = "avatar-choice";
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(selected));
+    button.addEventListener("click", onChoose);
+
+    return button;
+}
+
+function renderAvatarChoices() {
+    const chosen = parseAvatar(deviceAvatar);
+    const color = chosen?.color || AVATAR_COLORS[0];
+
+    const automatic = createChoice("Automatic", !chosen, () => chooseAvatar(""));
+
+    automatic.textContent = "Auto";
+
+    const icons = Object.entries(AVATAR_ICONS).map(([icon, emoji]) => {
+        const button = createChoice(icon, chosen?.icon === icon, () =>
+            chooseAvatar(`${icon}-${color}`)
+        );
+
+        button.textContent = emoji;
+
+        return button;
+    });
+
+    avatarIcons.replaceChildren(automatic, ...icons);
+    avatarColors.hidden = !chosen;
+    avatarColors.replaceChildren(...AVATAR_COLORS.map(name => {
+        const button = createChoice(name, chosen?.color === name, () =>
+            chooseAvatar(`${chosen.icon}-${name}`)
+        );
+
+        button.classList.add(`avatar-${name}`);
+
+        return button;
+    }));
 }
 
 function renderTrustedDevices() {
