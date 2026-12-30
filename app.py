@@ -119,7 +119,8 @@ def request_connect(data):
             "deviceId": sender["deviceId"],
             "deviceName": sender["deviceName"],
             "socketId": request.sid,
-            "trusted": data.get("trusted") is True
+            "trusted": data.get("trusted") is True,
+            "resume": data.get("resume") is True
         },
         to=target["socketId"]
     )

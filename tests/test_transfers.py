@@ -129,20 +129,6 @@ def test_both_devices_can_send_at_once(pair, make_file):
     expect_received(second, to_second)
 
 
-def test_lost_connection_fails_the_transfer(pair, make_file):
-    sender, receiver = pair
-    path = make_file("lost.bin", 60_000_000)
-
-    send(sender, receiver, path)
-    wait_until_moving(sender)
-    queue_files(sender, make_file("queued.bin", 1_000))
-    receiver.evaluate("peerConnection.close()")
-
-    expect_queue(sender, "Failed", "Failed")
-    expect(sender.locator(".transfer-card .speed")).to_have_text("Failed")
-    assert receiver.downloads == []
-
-
 def test_queued_files_never_go_to_another_device(pair, open_device, make_file):
     sender, receiver = pair
     other = open_device("Gamma")

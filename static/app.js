@@ -29,6 +29,7 @@ let isProcessingQueue = false;
 let sendSession = null;
 let receiveSession = null;
 let receiveChain = Promise.resolve();
+let reconnecting = null;
 const cancelledTransferIds = new Set();
 
 const CHUNK_SIZE = 16 * 1024;
@@ -37,6 +38,10 @@ const LOW_BUFFERED_BYTES = 256 * 1024;
 const MAX_UNCONFIRMED_BYTES = 8 * 1024 * 1024;
 const CONFIRM_EVERY_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60 * 1000;
+const RECONNECT_EVERY_MS = 3 * 1000;
+const RECONNECT_ATTEMPT_MS = 10 * 1000;
+const RECONNECT_GIVE_UP_MS = 2 * 60 * 1000;
+const DISCONNECT_GRACE_MS = 5 * 1000;
 
 let lastTransferStatusMessage = null;
 let screenWakeLock = null;
@@ -467,7 +472,9 @@ function createSession(direction, id) {
     return {
         direction,
         id,
+        peerId: connectedPeer?.deviceId,
         channel: dataChannel,
+        online: true,
         paused: false,
         ended: null,
         waiters: [],
@@ -571,24 +578,20 @@ function handlePeerTransferCancelled(message) {
     }
 }
 
-function handleConnectionLost() {
-    const interrupted =
-        isActiveTransferRunning() ||
-        transferQueue.some(item => item.state === "Queued");
+// Queued files were meant for this device, so they must not be sent to
+// whichever device connects next.
+function endAllTransfers(message) {
+    stopReconnecting();
 
-    // Queued files were meant for this device, so they must not be sent to
-    // whichever device connects next.
     transferQueue.forEach(item => {
         if (item.state === "Queued") {
             item.state = "Failed";
         }
     });
 
-    endSession(sendSession, "Failed", "Connection lost. Transfer failed.");
-    endSession(receiveSession, "Failed", "Connection lost. Transfer failed.");
+    endSession(sendSession, "Failed", message);
+    endSession(receiveSession, "Failed", message);
     renderQueueCard();
-
-    return interrupted;
 }
 
 function isActiveTransferRunning() {
@@ -682,7 +685,7 @@ function applyPauseState(session, paused, message) {
 }
 
 function togglePause(session) {
-    if (!isSessionRunning(session)) return;
+    if (!isSessionRunning(session) || !session.online) return;
 
     const paused = !session.paused;
 
@@ -881,7 +884,7 @@ async function runQueueTransfer(session, item) {
 
     const files = await prepareQueueFiles(session, item);
 
-    sendControl(session, {
+    sendData(session, {
         type: "files_request",
         files: files.map(file => ({
             name: file.name,
@@ -901,7 +904,7 @@ async function runQueueTransfer(session, item) {
         await sendSingleFile(session, files[i], i + 1, files.length);
     }
 
-    sendControl(session, { type: "all_complete" });
+    sendData(session, { type: "all_complete" });
     setQueueItemState(item, "Verifying");
     statusText.innerText = "Waiting for the receiver to verify the files...";
 
@@ -929,6 +932,8 @@ async function processQueue() {
     session.accepted = false;
     session.result = null;
     session.sentBytes = 0;
+    session.unconfirmed = [];
+    session.handled = 0;
     session.confirmedBytes = 0;
     session.fileCards = new Map();
     sendSession = session;
@@ -967,6 +972,27 @@ async function processQueue() {
     processQueue();
 }
 
+// File data is kept until the receiver confirms it, so it can be sent again
+// after the connection was lost. MAX_UNCONFIRMED_BYTES limits how much.
+function sendData(session, payload) {
+    const data = payload instanceof ArrayBuffer
+        ? payload
+        : JSON.stringify({ ...payload, transferId: session.id });
+
+    session.unconfirmed.push(data);
+
+    if (session.online && session.channel.readyState === "open") {
+        session.channel.send(data);
+    }
+}
+
+function confirmData(session, handled) {
+    if (handled > session.handled) {
+        session.unconfirmed.splice(0, handled - session.handled);
+        session.handled = handled;
+    }
+}
+
 function isChannelOpen() {
     return Boolean(dataChannel) && dataChannel.readyState === "open";
 }
@@ -978,18 +1004,228 @@ function joinTransferRoom(roomId) {
 }
 
 function resetConnection() {
-    handleConnectionLost();
+    endAllTransfers("Connection closed. Transfer failed.");
+    closeConnection();
+    connectedPeer = null;
+}
 
+// Closes the connection but leaves its transfers waiting for a new one.
+function closeConnection() {
     const oldChannel = dataChannel;
     const oldConnection = peerConnection;
 
+    [sendSession, receiveSession].filter(isSessionRunning).forEach(session => {
+        session.online = false;
+    });
+
     dataChannel = null;
     peerConnection = null;
-    connectedPeer = null;
     roomId = null;
 
     if (oldChannel) oldChannel.close();
     if (oldConnection) oldConnection.close();
+}
+
+function hasUnfinishedTransfers() {
+    return (
+        isActiveTransferRunning() ||
+        transferQueue.some(item => item.state === "Queued")
+    );
+}
+
+// Returns false when there is no transfer worth reconnecting for.
+function startReconnecting() {
+    if (!hasUnfinishedTransfers()) return false;
+
+    if (reconnecting) {
+        // An attempt failed: the next one doesn't have to wait for it.
+        reconnecting.attemptEnds = 0;
+        return true;
+    }
+
+    closeConnection();
+
+    reconnecting = {
+        peer: connectedPeer,
+        tries: 0,
+        attemptEnds: 0,
+        interval: setInterval(tryToReconnect, RECONNECT_EVERY_MS),
+        giveUp: setTimeout(
+            () => endAllTransfers("Connection lost. Transfer failed."),
+            RECONNECT_GIVE_UP_MS
+        )
+    };
+
+    [sendSession, receiveSession].filter(isSessionRunning).forEach(session => {
+        session.openCards.forEach(card =>
+            setTransferCardSpeedText(card, "Reconnecting...")
+        );
+    });
+    setTransferStatus(
+        `Connection lost. Reconnecting to ${connectedPeer.deviceName}...`
+    );
+    tryToReconnect();
+
+    return true;
+}
+
+function stopReconnecting() {
+    if (!reconnecting) return;
+
+    clearInterval(reconnecting.interval);
+    clearTimeout(reconnecting.giveUp);
+    reconnecting = null;
+
+    if (outgoingRequest?.resume) {
+        outgoingRequest = null;
+    }
+}
+
+function tryToReconnect() {
+    if (!hasUnfinishedTransfers()) {
+        stopReconnecting();
+        return;
+    }
+
+    const { peer } = reconnecting;
+
+    reconnecting.tries += 1;
+
+    // One device goes first, so that their requests don't cross. The other
+    // steps in later, in case the first one never noticed the problem.
+    if (deviceId > peer.deviceId && reconnecting.tries < 4) return;
+    if (!socket.connected || Date.now() < reconnecting.attemptEnds) return;
+    if (outgoingRequest && !outgoingRequest.resume) return;
+
+    closeConnection();
+    reconnecting.attemptEnds = Date.now() + RECONNECT_ATTEMPT_MS;
+    sendConnectRequest(peer, true);
+}
+
+// Whether this page still remembers a transfer with that device.
+function canResumeWith(peerId) {
+    return (
+        connectedPeer?.deviceId === peerId &&
+        [sendSession, receiveSession].some(session => session?.peerId === peerId)
+    );
+}
+
+function describeSession(session) {
+    if (!session || session.peerId !== connectedPeer.deviceId) return null;
+
+    return {
+        id: session.id,
+        ended: session.ended?.state || null,
+        paused: session.paused,
+        accepted: session.accepted,
+        handled: session.handled,
+        bytes: session.processedBytes,
+        finishedFiles: session.finishedFiles,
+        failedFiles: session.failedFiles,
+        result: session.result
+    };
+}
+
+// Each side tells the other what it has, because messages may have been lost
+// together with the old connection.
+function sendSync(channel) {
+    if (channel !== dataChannel || channel.readyState !== "open") return;
+
+    channel.send(JSON.stringify({
+        type: "sync",
+        sending: describeSession(sendSession),
+        receiving: describeSession(receiveSession)
+    }));
+
+    [sendSession, receiveSession].filter(isSessionRunning).forEach(session => {
+        session.channel = channel;
+    });
+}
+
+function handleSync(channel, { sending, receiving }) {
+    if (isSessionRunning(receiveSession) && !receiveSession.online) {
+        resumeReceiving(receiveSession, channel, sending);
+    }
+
+    if (isSessionRunning(sendSession) && !sendSession.online) {
+        resumeSending(sendSession, channel, receiving);
+    }
+
+    processQueue();
+}
+
+function endFromSync(session, peer) {
+    if (peer?.id === session.id && peer.ended === "Cancelled") {
+        endSession(session, "Cancelled", "Transfer cancelled by peer");
+    } else if (peer?.id === session.id && peer.ended === "Rejected") {
+        endSession(session, "Rejected", "Receiver rejected the files.");
+    } else {
+        endSession(session, "Failed", "The other device lost this transfer.");
+    }
+}
+
+function resumeReceiving(session, channel, peer) {
+    if (peer?.id !== session.id || peer.ended) {
+        endFromSync(session, peer);
+        return;
+    }
+
+    session.channel = channel;
+    session.online = true;
+    showResumed(session, peer.paused);
+}
+
+function resumeSending(session, channel, peer) {
+    const known = peer?.id === session.id;
+
+    if (known && peer.result) {
+        confirmFiles(session, peer);
+        session.result = peer.result;
+        session.online = true;
+        wakeSession(session);
+        return;
+    }
+
+    // An unknown transfer is fine if the request itself was what got lost.
+    if (known ? peer.ended : session.handled > 0) {
+        endFromSync(session, peer);
+        return;
+    }
+
+    if (known) {
+        confirmFiles(session, peer);
+        confirmData(session, peer.handled);
+        session.confirmedBytes = peer.bytes;
+        session.accepted = session.accepted || peer.accepted;
+    }
+
+    session.channel = channel;
+    session.online = true;
+    session.unconfirmed.forEach(data => channel.send(data));
+    showResumed(session, known && peer.paused);
+}
+
+function confirmFiles(session, peer) {
+    for (let number = 1; number <= peer.finishedFiles; number++) {
+        showFileResult(session, number, !peer.failedFiles.includes(number));
+    }
+}
+
+function showResumed(session, peerPaused) {
+    if (session.paused || peerPaused) {
+        applyPauseState(session, true, "Reconnected. Transfer is paused.");
+        return;
+    }
+
+    session.openCards.forEach(card =>
+        setTransferCardSpeedText(card, "Resuming...")
+    );
+    setTransferStatus(
+        session.accepted
+            ? "Reconnected. Transfer continuing..."
+            : "Reconnected. Waiting for the receiver to accept files..."
+    );
+    wakeSession(session);
 }
 
 function goOnline() {
@@ -1007,7 +1243,7 @@ function goOnline() {
         deviceName
     });
 
-    if (!isChannelOpen()) {
+    if (!isChannelOpen() && !reconnecting) {
         statusText.innerText = "🟢 Online • Searching for nearby devices";
     }
 }
@@ -1064,6 +1300,11 @@ socket.on("devices-updated", (devices) => {
 });
 
 async function requestConnect(peer) {
+    if (reconnecting?.peer.deviceId === peer.deviceId) {
+        tryToReconnect();
+        return;
+    }
+
     if (isActiveTransferRunning()) {
         const confirmed = await showModal({
             title: "Stop Current Transfer?",
@@ -1075,25 +1316,47 @@ async function requestConnect(peer) {
         if (!confirmed) return;
     }
 
-    const request = { deviceId: peer.deviceId, peer };
+    if (reconnecting) {
+        endAllTransfers("Transfer stopped.");
+    }
+
+    sendConnectRequest(peer, false);
+    statusText.innerText = "Connection request sent to " + peer.deviceName;
+}
+
+function sendConnectRequest(peer, resume) {
+    const request = { deviceId: peer.deviceId, peer, resume };
 
     outgoingRequest = request;
-    statusText.innerText = "Connection request sent to " + peer.deviceName;
 
     // The current connection stays open until the other device accepts.
     socket.emit("request-connect", {
         targetDeviceId: peer.deviceId,
-        trusted: isTrustedDevice(peer.deviceId)
+        trusted: isTrustedDevice(peer.deviceId),
+        resume
     }, ({ delivered }) => {
-        if (!delivered && outgoingRequest === request) {
-            outgoingRequest = null;
+        if (delivered || outgoingRequest !== request) return;
+
+        outgoingRequest = null;
+
+        if (!resume) {
             statusText.innerText = peer.deviceName + " is no longer online.";
+        } else if (reconnecting) {
+            reconnecting.attemptEnds = 0;
         }
     });
 }
 
-async function acceptIncomingConnection(senderDevice) {
-    resetConnection();
+async function acceptIncomingConnection(senderDevice, resume = false) {
+    if (resume) {
+        closeConnection();
+    } else {
+        resetConnection();
+    }
+
+    if (reconnecting) {
+        reconnecting.attemptEnds = Date.now() + RECONNECT_ATTEMPT_MS;
+    }
 
     if (outgoingRequest?.deviceId === senderDevice.deviceId) {
         outgoingRequest = null;
@@ -1113,6 +1376,12 @@ async function acceptIncomingConnection(senderDevice) {
         roomId: newRoomId
     }, ({ delivered }) => {
         if (!delivered && roomId === newRoomId) {
+            if (resume) {
+                closeConnection();
+                startReconnecting();
+                return;
+            }
+
             resetConnection();
             statusText.innerText = senderDevice.deviceName + " is no longer online.";
         }
@@ -1144,7 +1413,33 @@ function askToConnect(senderDevice, signal) {
     });
 }
 
+async function handleResumeRequest(senderDevice) {
+    const peerId = senderDevice.deviceId;
+
+    if (!canResumeWith(peerId)) {
+        declineConnection(senderDevice, false);
+        return;
+    }
+
+    const requestsCrossed =
+        outgoingRequest?.resume &&
+        outgoingRequest.deviceId === peerId &&
+        deviceId < peerId;
+
+    if (requestsCrossed) {
+        declineConnection(senderDevice, true);
+        return;
+    }
+
+    await acceptIncomingConnection(senderDevice, true);
+}
+
 socket.on("incoming-connect", async (senderDevice) => {
+    if (senderDevice.resume) {
+        await handleResumeRequest(senderDevice);
+        return;
+    }
+
     if (incomingRequest) {
         declineConnection(senderDevice, true);
         return;
@@ -1153,7 +1448,8 @@ socket.on("incoming-connect", async (senderDevice) => {
     // Even a trusted device may not replace a connection to another device
     // without asking.
     const replacesOther =
-        isChannelOpen() && connectedPeer.deviceId !== senderDevice.deviceId;
+        (isChannelOpen() || isActiveTransferRunning()) &&
+        connectedPeer.deviceId !== senderDevice.deviceId;
 
     const autoAccept =
         senderDevice.trusted === true &&
@@ -1210,9 +1506,20 @@ socket.on("incoming-connect", async (senderDevice) => {
 socket.on("connect-declined", ({ deviceId: peerId, busy }) => {
     if (outgoingRequest?.deviceId !== peerId) return;
 
-    const { deviceName: peerName } = outgoingRequest.peer;
+    const { resume, peer: { deviceName: peerName } } = outgoingRequest;
 
     outgoingRequest = null;
+
+    if (resume) {
+        if (busy && reconnecting) {
+            reconnecting.attemptEnds = 0;
+        } else {
+            endAllTransfers(`${peerName} no longer has this transfer.`);
+        }
+
+        return;
+    }
+
     statusText.innerText = busy
         ? `${peerName} is answering another request. Try again soon.`
         : `${peerName} declined the connection.`;
@@ -1222,7 +1529,7 @@ socket.on("connect-accepted", async (data) => {
     // Only a device that this one asked may start a connection.
     if (outgoingRequest?.deviceId !== data.deviceId) return;
 
-    const { peer } = outgoingRequest;
+    const { peer, resume } = outgoingRequest;
 
     outgoingRequest = null;
 
@@ -1232,7 +1539,11 @@ socket.on("connect-accepted", async (data) => {
         incomingRequest.prompt.abort();
     }
 
-    resetConnection();
+    if (resume) {
+        closeConnection();
+    } else {
+        resetConnection();
+    }
 
     roomId = data.roomId;
     connectedPeer = peer;
@@ -1304,18 +1615,26 @@ function createPeerConnection() {
         const state = connection.connectionState;
 
         if (state === "failed" || state === "closed") {
-            if (!handleConnectionLost()) {
+            if (!startReconnecting()) {
                 statusText.innerText = "Connection: " + state;
             }
         } else if (state === "disconnected") {
             setTransferStatus("Connection interrupted. Trying to recover...");
+            setTimeout(() => {
+                if (
+                    connection === peerConnection &&
+                    connection.connectionState === "disconnected"
+                ) {
+                    startReconnecting();
+                }
+            }, DISCONNECT_GRACE_MS);
         } else if (state === "connected") {
             setTransferStatus(
                 isActiveTransferRunning()
                     ? "Connection recovered. Transfer continuing..."
                     : "CONNECTED ✓ Ready to send."
             );
-        } else {
+        } else if (!reconnecting) {
             statusText.innerText = "Connection: " + state;
         }
     };
@@ -1333,12 +1652,15 @@ function setupDataChannel() {
 
     channel.binaryType = "arraybuffer";
     channel.bufferedAmountLowThreshold = LOW_BUFFERED_BYTES;
-    receiveChain = Promise.resolve();
 
     channel.onopen = () => {
         if (channel !== dataChannel) return;
 
+        stopReconnecting();
         statusText.innerText = "CONNECTED ✓ Ready to send.";
+
+        // Data that arrived before is finished first, so that it is counted.
+        receiveChain = receiveChain.then(() => sendSync(channel));
     };
 
     channel.onbufferedamountlow = () => {
@@ -1350,13 +1672,13 @@ function setupDataChannel() {
     channel.onmessage = (event) => {
         if (channel !== dataChannel) return;
 
-        receiveData(event.data);
+        receiveData(channel, event.data);
     };
 
     channel.onclose = () => {
         if (channel !== dataChannel) return;
 
-        if (!handleConnectionLost()) {
+        if (!startReconnecting()) {
             statusText.innerText = "Data channel closed.";
         }
     };
@@ -1458,7 +1780,7 @@ async function sendSingleFile(session, file, fileNumber, totalFiles) {
 
     await waitUntil(session, () => !session.paused);
 
-    sendControl(session, {
+    sendData(session, {
         type: "metadata",
         name: file.name,
         relativePath,
@@ -1482,10 +1804,11 @@ async function sendSingleFile(session, file, fileNumber, totalFiles) {
     let fileDigest = new Uint8Array(32);
 
     while (offset < file.size) {
-        // The second and third conditions keep a slow receiver from having to
+        // The last two conditions keep a slow receiver from having to
         // hold a large file in memory.
         await waitUntil(session, () =>
             !session.paused &&
+            session.online &&
             session.channel.bufferedAmount <= MAX_BUFFERED_BYTES &&
             session.sentBytes - session.confirmedBytes < MAX_UNCONFIRMED_BYTES
         );
@@ -1497,14 +1820,14 @@ async function sendSingleFile(session, file, fileNumber, totalFiles) {
         assertSessionRunning(session);
 
         // The description and its bytes are sent together, with no wait between.
-        sendControl(session, {
+        sendData(session, {
             type: "chunk_meta",
             fileNumber,
             chunkIndex,
             size: buffer.byteLength,
             sha256: toHex(chunkDigest)
         });
-        session.channel.send(buffer);
+        sendData(session, buffer);
 
         offset += buffer.byteLength;
         session.sentBytes += buffer.byteLength;
@@ -1527,7 +1850,7 @@ async function sendSingleFile(session, file, fileNumber, totalFiles) {
         }
     }
 
-    sendControl(session, {
+    sendData(session, {
         type: "file_complete",
         fileNumber,
         digest: toHex(fileDigest)
@@ -1544,11 +1867,16 @@ function handleFileResult(message) {
 
     if (!isSessionRunning(session) || session.id !== message.transferId) return;
 
-    const card = session.fileCards.get(message.fileNumber);
+    confirmData(session, message.handled);
+    showFileResult(session, message.fileNumber, message.ok);
+}
 
-    if (!card) return;
+function showFileResult(session, fileNumber, ok) {
+    const card = session.fileCards.get(fileNumber);
 
-    if (message.ok) {
+    if (!card || !session.openCards.has(card)) return;
+
+    if (ok) {
         markTransferCardComplete(card);
     } else {
         markTransferCardStopped(card, "Failed ✕");
@@ -1611,7 +1939,7 @@ function failReceivedFile(session, text, error) {
     discardReceivedFile(file);
     markTransferCardStopped(file.card, text);
     session.openCards.delete(file.card);
-    session.failedFiles += 1;
+    session.failedFiles.push(file.fileNumber);
     setTransferStatus(`${text} ${file.relativePath}`);
 }
 
@@ -1688,7 +2016,8 @@ async function receiveChunk(session, data) {
         session.confirmedBytes = session.processedBytes;
         sendControl(session, {
             type: "transfer_progress",
-            bytes: session.confirmedBytes
+            bytes: session.confirmedBytes,
+            handled: session.handled
         });
     }
 }
@@ -1783,16 +2112,19 @@ async function finishReceivedFile(session, message) {
     }
 
     session.file = null;
+    session.finishedFiles = file.fileNumber;
     sendControl(session, {
         type: "file_result",
         fileNumber: file.fileNumber,
+        handled: session.handled,
         ok: !file.failed
     });
 }
 
 function finishReceiving(session) {
-    const failed = session.failedFiles;
+    const failed = session.failedFiles.length;
 
+    session.result = { failed };
     sendControl(session, { type: "transfer_result", failed });
 
     if (failed > 0) {
@@ -1816,7 +2148,10 @@ async function handleFilesRequest(message) {
     session.accepted = false;
     session.prompt = new AbortController();
     session.file = null;
-    session.failedFiles = 0;
+    session.failedFiles = [];
+    session.finishedFiles = 0;
+    session.result = null;
+    session.handled = 1;
     session.totalBytes = message.totalSize;
     session.receivedBytes = 0;
     session.processedBytes = 0;
@@ -1886,6 +2221,10 @@ function handleControlMessage(message) {
             }
             return true;
         case "transfer_progress":
+            if (findRunningSession(message.transferId) === sendSession) {
+                confirmData(sendSession, message.handled);
+            }
+
             updateSendSession(message, { confirmedBytes: message.bytes });
             return true;
         case "file_result":
@@ -1899,14 +2238,24 @@ function handleControlMessage(message) {
     }
 }
 
-function receiveData(data) {
+function receiveData(channel, data) {
     const message = typeof data === "string" ? JSON.parse(data) : null;
+
+    if (message?.type === "sync") {
+        handleSync(channel, message);
+        return;
+    }
 
     if (message && handleControlMessage(message)) return;
 
     // File data is handled strictly in the order it arrived.
     receiveChain = receiveChain
-        .then(() => handleTransferData(message, data))
+        .then(() => {
+            // What a lost connection left behind will be sent again.
+            if (channel !== dataChannel) return;
+
+            return handleTransferData(message, data);
+        })
         .catch(error => console.error("Receive data error:", error));
 }
 
@@ -1922,12 +2271,17 @@ async function handleTransferData(message, data) {
     // Leftovers of a cancelled or failed transfer are ignored.
     if (!isSessionRunning(session) || !session.accepted) return;
 
+    if (message && message.transferId !== session.id) return;
+
+    await handleFileMessage(session, message, data);
+    session.handled += 1;
+}
+
+async function handleFileMessage(session, message, data) {
     if (!message) {
         await receiveChunk(session, data);
         return;
     }
-
-    if (message.transferId !== session.id) return;
 
     switch (message.type) {
         case "metadata":
