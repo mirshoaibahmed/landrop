@@ -1117,3 +1117,100 @@ progress {
 .footer-content a:hover {
     color: #93c5fd;
 }
+/* =========================
+   Settings and pairing
+========================= */
+
+.section-action {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.button-secondary {
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    box-shadow: none;
+}
+
+.panel {
+    width: min(calc(100% - 32px), 480px);
+    max-height: 90vh;
+    padding: 28px;
+    border-radius: 24px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: #131d31;
+    color: var(--text);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+}
+
+.panel::backdrop {
+    background: rgba(2, 6, 23, 0.72);
+}
+
+.panel h2 {
+    margin: 0 0 18px;
+}
+
+.panel h3 {
+    margin: 26px 0 10px;
+    font-size: 1.05rem;
+}
+
+.panel p {
+    margin: 0 0 14px;
+    line-height: 1.55;
+    color: var(--muted);
+}
+
+.panel-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 8px;
+}
+
+.panel-row input[type="text"] {
+    min-width: 0;
+    margin-top: 0;
+}
+
+.panel-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 24px;
+}
+
+.panel .panel-warning {
+    margin-top: 14px;
+    color: #fde68a;
+}
+
+.trusted-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    color: #cbd5e1;
+}
+
+.trusted-list li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 0;
+    overflow-wrap: anywhere;
+}
+
+.qr-code {
+    max-width: 280px;
+    margin: 0 auto;
+    border-radius: 16px;
+    overflow: hidden;
+}
+
+.qr-code svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}

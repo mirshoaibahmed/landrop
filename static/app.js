@@ -1,11 +1,11 @@
 
-const socket = io();
+// settings.js connects, once everything that answers messages has loaded.
+const socket = io({ autoConnect: false });
 
 const largeFileMode = Boolean(window.streamSaver);
 
 if (largeFileMode) {
-    streamSaver.mitm =
-        "https://jimmywarting.github.io/StreamSaver.js/mitm.html?version=2.0.0";
+    streamSaver.mitm = "/static/vendor/streamsaver/mitm.html?version=2.0.0";
 }
 
 let deviceId = null;
@@ -14,6 +14,11 @@ let deviceName = localStorage.getItem("landrop_device_name");
 let connectedPeer = null;
 let outgoingRequest = null;
 let incomingRequest = null;
+let onlineDevices = [];
+
+// The code in the QR code this device is showing, and the one it scanned.
+let shownPairCode = null;
+let scannedPairing = null;
 let roomId = null;
 
 let peerConnection = null;
@@ -186,42 +191,36 @@ function formatBytes(bytes) {
 
 function getTrustedDevices() {
     try {
-        const raw = localStorage.getItem("landrop_trusted_devices");
+        const saved = JSON.parse(
+            localStorage.getItem("landrop_trusted_devices")
+        );
 
-        if (!raw) return [];
-
-        const parsed = JSON.parse(raw);
-
-        return Array.isArray(parsed) ? parsed : [];
+        // Earlier versions saved only the ID.
+        return saved.map(device =>
+            typeof device === "string" ? { id: device, name: null } : device
+        );
     } catch {
         return [];
     }
 }
 
-function isTrustedDevice(deviceId) {
-    return getTrustedDevices().includes(deviceId);
+function saveTrustedDevices(devices) {
+    localStorage.setItem("landrop_trusted_devices", JSON.stringify(devices));
+    renderDevices();
 }
 
-function trustDevice(deviceId) {
-    const trusted = getTrustedDevices();
+function isTrustedDevice(deviceId) {
+    return getTrustedDevices().some(device => device.id === deviceId);
+}
 
-    if (!trusted.includes(deviceId)) {
-        trusted.push(deviceId);
-        localStorage.setItem(
-            "landrop_trusted_devices",
-            JSON.stringify(trusted)
-        );
-    }
+function trustDevice(deviceId, name) {
+    untrustDevice(deviceId);
+    saveTrustedDevices([...getTrustedDevices(), { id: deviceId, name }]);
 }
 
 function untrustDevice(deviceId) {
-    const trusted = getTrustedDevices().filter(
-        id => id !== deviceId
-    );
-
-    localStorage.setItem(
-        "landrop_trusted_devices",
-        JSON.stringify(trusted)
+    saveTrustedDevices(
+        getTrustedDevices().filter(device => device.id !== deviceId)
     );
 }
 
@@ -233,6 +232,9 @@ function showModal({
     cancelText = "Cancel",
     signal = null
 }) {
+    // An open panel would cover the question.
+    document.querySelectorAll("dialog[open]").forEach(panel => panel.close());
+
     return new Promise((resolve) => {
         const overlay = document.createElement("div");
         overlay.className = "modal-overlay";
@@ -1255,9 +1257,15 @@ socket.on("device-id", (data) => {
 });
 
 socket.on("devices-updated", (devices) => {
+    onlineDevices = devices;
+    renderDevices();
+    connectToScannedDevice();
+});
+
+function renderDevices() {
     deviceList.innerHTML = "";
 
-    devices
+    onlineDevices
         .filter(device => device.deviceId !== deviceId)
         .forEach(device => {
             const li = document.createElement("li");
@@ -1297,9 +1305,9 @@ socket.on("devices-updated", (devices) => {
 
             deviceList.appendChild(li);
         });
-});
+}
 
-async function requestConnect(peer) {
+async function requestConnect(peer, pairCode = null) {
     if (reconnecting?.peer.deviceId === peer.deviceId) {
         tryToReconnect();
         return;
@@ -1320,11 +1328,11 @@ async function requestConnect(peer) {
         endAllTransfers("Transfer stopped.");
     }
 
-    sendConnectRequest(peer, false);
+    sendConnectRequest(peer, false, pairCode);
     statusText.innerText = "Connection request sent to " + peer.deviceName;
 }
 
-function sendConnectRequest(peer, resume) {
+function sendConnectRequest(peer, resume, pairCode = null) {
     const request = { deviceId: peer.deviceId, peer, resume };
 
     outgoingRequest = request;
@@ -1333,7 +1341,8 @@ function sendConnectRequest(peer, resume) {
     socket.emit("request-connect", {
         targetDeviceId: peer.deviceId,
         trusted: isTrustedDevice(peer.deviceId),
-        resume
+        resume,
+        pairCode
     }, ({ delivered }) => {
         if (delivered || outgoingRequest !== request) return;
 
@@ -1451,10 +1460,18 @@ socket.on("incoming-connect", async (senderDevice) => {
         (isChannelOpen() || isActiveTransferRunning()) &&
         connectedPeer.deviceId !== senderDevice.deviceId;
 
-    const autoAccept =
-        senderDevice.trusted === true &&
-        isTrustedDevice(senderDevice.deviceId) &&
-        !replacesOther;
+    // Knowing the code proves that someone could see this device's screen.
+    const scannedCode =
+        isPairingOpen() && senderDevice.pairCode === shownPairCode;
+
+    const trustEachOther =
+        senderDevice.trusted === true && isTrustedDevice(senderDevice.deviceId);
+
+    const autoAccept = (scannedCode || trustEachOther) && !replacesOther;
+
+    if (scannedCode) {
+        closePairing();
+    }
 
     if (!autoAccept) {
         const request = {
@@ -1489,7 +1506,7 @@ socket.on("incoming-connect", async (senderDevice) => {
 
     await acceptIncomingConnection(senderDevice);
 
-    if (!autoAccept && !isTrustedDevice(senderDevice.deviceId)) {
+    if (!isTrustedDevice(senderDevice.deviceId)) {
         const trust = await showModal({
             title: "Trust Device",
             message: "Trust this device for faster connections next time?",
@@ -1498,7 +1515,7 @@ socket.on("incoming-connect", async (senderDevice) => {
         });
 
         if (trust) {
-            trustDevice(senderDevice.deviceId);
+            trustDevice(senderDevice.deviceId, senderDevice.deviceName);
         }
     }
 });
@@ -1740,7 +1757,8 @@ window.requestFileSend = requestFileSend;
 socket.on("connect", goOnline);
 
 socket.on("disconnect", () => {
-    deviceList.innerHTML = "";
+    onlineDevices = [];
+    renderDevices();
 
     if (!isChannelOpen()) {
         statusText.innerText = "Offline. Reconnecting...";

@@ -17,7 +17,7 @@ from helpers import connect
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Stands in for StreamSaver so that these tests don't depend on its website.
+# Stands in for StreamSaver so that tests can hold back its writes.
 FAKE_STREAM_SAVER = """
 window.written = 0;
 window.closedStreams = 0;
@@ -82,13 +82,14 @@ def open_device(browser, server):
     def open_page(name, stream_saver=False):
         context = browser.new_context(accept_downloads=True)
         contexts.append(context)
-        context.route(
-            re.compile(r"StreamSaver"),
-            lambda route: route.fulfill(
-                body=FAKE_STREAM_SAVER if stream_saver else "",
-                content_type="text/javascript",
-            ),
-        )
+        if stream_saver != "real":
+            context.route(
+                re.compile(r"StreamSaver"),
+                lambda route: route.fulfill(
+                    body=FAKE_STREAM_SAVER if stream_saver else "",
+                    content_type="text/javascript",
+                ),
+            )
         context.add_init_script(
             f"localStorage.setItem('landrop_device_name', {json.dumps(name)})"
         )

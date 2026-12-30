@@ -1,6 +1,7 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="utf-8">
     <title>LANDrop Web</title>
 
     <meta
@@ -10,18 +11,12 @@
     <link
         rel="stylesheet"
         href="/static/styles.css">
+
+    <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+    <meta name="theme-color" content="#07111f">
 </head>
-<footer class="footer">
-    <div class="footer-content">
-        <span>LANDrop v0.1.0 Alpha</span>
-        <span>•</span>
-        <span>Built by Mir Shoaib Ahmed</span>
-        <span>•</span>
-        <a href="https://github.com/mirshoaibahmed/landrop" target="_blank">
-            View Source
-        </a>
-    </div>
-</footer>
 <body>
     <div class="orb one"></div>
     <div class="orb two"></div>
@@ -61,6 +56,14 @@
                 <div class="section-action">
                     <button onclick="goOnline()">
                         Go Online
+                    </button>
+
+                    <button type="button" class="button-secondary" id="openPairing">
+                        Show QR Code
+                    </button>
+
+                    <button type="button" class="button-secondary" id="openSettings">
+                        Settings
                     </button>
                 </div>
 
@@ -163,9 +166,62 @@
         </section>
     </main>
 
-    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/streamsaver@2.0.6/StreamSaver.min.js"></script>
+    <footer class="footer">
+        <div class="footer-content">
+            <span>LANDrop v0.1.0 Alpha</span>
+            <span>•</span>
+            <span>Built by Mir Shoaib Ahmed</span>
+            <span>•</span>
+            <a href="https://github.com/mirshoaibahmed/landrop" target="_blank">
+                View Source
+            </a>
+        </div>
+    </footer>
+
+    <dialog class="panel" id="settingsDialog" aria-labelledby="settingsTitle">
+        <h2 id="settingsTitle">Settings</h2>
+
+        <form id="deviceNameForm">
+            <label for="newDeviceName">Device name</label>
+
+            <div class="panel-row">
+                <input id="newDeviceName" type="text" maxlength="60" required>
+                <button type="submit">Save</button>
+            </div>
+        </form>
+
+        <h3>Trusted devices</h3>
+        <ul class="trusted-list" id="trustedList"></ul>
+
+        <h3>Install LANDrop</h3>
+        <p id="installHint"></p>
+        <button type="button" id="installButton" hidden>Install App</button>
+
+        <form method="dialog" class="panel-actions">
+            <button class="button-secondary">Close</button>
+        </form>
+    </dialog>
+
+    <dialog class="panel" id="pairingDialog" aria-labelledby="pairingTitle">
+        <h2 id="pairingTitle">Connect a Phone</h2>
+        <p>Scan this code with the camera of a device on the same Wi-Fi.
+            It connects right away.</p>
+        <div class="qr-code" id="qrCode"></div>
+        <p class="panel-warning" id="pairingWarning" hidden>
+            Other devices can't open this address. The code works once LANDrop
+            is opened from its https:// address.
+        </p>
+
+        <form method="dialog" class="panel-actions">
+            <button class="button-secondary">Close</button>
+        </form>
+    </dialog>
+
+    <script src="/static/vendor/socket.io.min.js"></script>
+    <script src="/static/vendor/jszip.min.js"></script>
+    <script src="/static/vendor/streamsaver/StreamSaver.js"></script>
+    <script src="/static/vendor/qrcode.js"></script>
     <script src="/static/app.js"></script>
+    <script src="/static/settings.js"></script>
 </body>
 </html>

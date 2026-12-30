@@ -83,6 +83,14 @@ def home():
     return render_template("index.html")
 
 
+@app.after_request
+def forbid_framing(response):
+    """Stops other websites from hiding this page and tricking people to click."""
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+
+    return response
+
+
 @socketio.on("go-online")
 def go_online(data):
     # The key stays between the device and the server. Others only see the ID made
@@ -120,7 +128,8 @@ def request_connect(data):
             "deviceName": sender["deviceName"],
             "socketId": request.sid,
             "trusted": data.get("trusted") is True,
-            "resume": data.get("resume") is True
+            "resume": data.get("resume") is True,
+            "pairCode": str(data.get("pairCode") or "")[:64]
         },
         to=target["socketId"]
     )
