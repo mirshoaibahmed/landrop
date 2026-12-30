@@ -1,3 +1,4 @@
 Flask
 Flask-SocketIO
-simple-websocketgunicorn
+simple-websocket
+gunicorn
