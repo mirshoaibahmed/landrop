@@ -185,11 +185,13 @@ Browsers only allow verified transfers on a secure page. `localhost` counts as o
 
 ### Host LANDrop
 
-LANDrop is set up for [Railway](https://railway.com), which provides the `https://` address. The server only helps devices find each other. Files go directly between them.
+LANDrop runs on [Render](https://render.com) or [Railway](https://railway.com), which provide the `https://` address. The server only helps devices find each other. Files go directly between them.
 
-On Railway, devices see each other when they share a public IP address, which normally means the same Wi-Fi. Some mobile and shared networks give many customers one address, so strangers there may see each other's device names. They still have to be accepted before they can connect.
+On both, devices see each other when they share a public IP address, which normally means the same Wi-Fi. Some mobile and shared networks give many customers one address, so strangers there may see each other's device names. They still have to be accepted before they can connect.
 
-This check relies on Railway's `X-Real-IP` header. To host LANDrop elsewhere, change `get_network()` in `app.py` first, or everyone may see each other.
+A free Render service sleeps after 15 minutes without visitors. The next visit then takes about a minute.
+
+This check relies on a header that the host sets: `CF-Connecting-IP` on Render and `X-Real-IP` on Railway. To host LANDrop elsewhere, change `get_network()` in `app.py` first, or everyone may see each other.
 
 ### Run the Tests
 

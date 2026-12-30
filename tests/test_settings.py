@@ -162,6 +162,10 @@ def test_app_can_be_installed_and_loads_nothing_from_elsewhere(open_device, serv
 
 def test_files_are_saved_by_the_included_stream_saver(open_device, make_file):
     a, b = open_device("Alpha"), open_device("Beta", stream_saver="real")
+    # Stream these small files too.
+    b.add_init_script("window.LANDROP_STREAM_MIN_BYTES = 0")
+    b.reload()
+    expect(b.locator("#status")).to_contain_text("Online")
     connect(a, b)
     files = [make_file("large.bin", 5_000_000), make_file("empty.bin", 0)]
 

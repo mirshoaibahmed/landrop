@@ -41,23 +41,24 @@ body::before {
 
 .orb {
     position: fixed;
-    width: 360px;
-    height: 360px;
+    /* A soft gradient: a blur filter this large is slow to draw. */
+    width: 500px;
+    height: 500px;
+    margin: -70px;
     border-radius: 50%;
-    filter: blur(70px);
     opacity: 0.35;
     animation: float 7s ease-in-out infinite alternate;
     pointer-events: none;
 }
 
 .orb.one {
-    background: #2563eb;
+    background: radial-gradient(closest-side, #2563eb 35%, transparent);
     top: 80px;
     left: -90px;
 }
 
 .orb.two {
-    background: #7c3aed;
+    background: radial-gradient(closest-side, #7c3aed 35%, transparent);
     right: -110px;
     top: 120px;
     animation-delay: 1.5s;
@@ -141,7 +142,6 @@ body::before {
     background: rgba(15, 23, 42, 0.72);
     border: 1px solid rgba(147, 197, 253, 0.20);
     box-shadow: 0 18px 50px rgba(0, 0, 0, 0.22);
-    backdrop-filter: blur(16px);
     animation: statFloat 4s ease-in-out infinite;
     overflow: hidden;
 }
@@ -200,7 +200,6 @@ body::before {
     border-radius: 28px;
     padding: 26px;
     box-shadow: 0 24px 80px rgba(0, 0, 0, 0.28);
-    backdrop-filter: blur(22px);
     animation: fadeUp 0.65s ease both;
     overflow: hidden;
 }
@@ -949,8 +948,8 @@ progress {
     }
 
     .orb {
-        width: 260px;
-        height: 260px;
+        width: 400px;
+        height: 400px;
     }
 }
 
@@ -963,9 +962,7 @@ progress {
     align-items: center;
     justify-content: center;
     padding: 24px;
-    background: rgba(2, 6, 23, 0.62);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: rgba(2, 6, 23, 0.74);
     opacity: 0;
     transition: opacity 0.28s ease;
 }

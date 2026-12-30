@@ -32,17 +32,33 @@ def is_behind_railway():
     return "RAILWAY_ENVIRONMENT_NAME" in os.environ
 
 
+def is_behind_render():
+    return "RENDER" in os.environ
+
+
+def get_client_address():
+    """The visitor's public address, as seen by the host's proxy.
+
+    Each header is one that the host's proxy sets itself, so a visitor can't
+    fake it. Anywhere else such headers are ignored.
+    """
+    if is_behind_railway():
+        return request.headers.get("X-Real-IP", "")
+
+    # Render's traffic comes through Cloudflare, which sets this header.
+    if is_behind_render():
+        return request.headers.get("CF-Connecting-IP", "")
+
+    return request.remote_addr or ""
+
+
 def get_network():
     """Names the network a device is on. Devices only see their own network.
 
     Devices behind the same router reach a hosted server from one public
-    address. On Railway that address is in X-Real-IP, which Railway's proxy
-    overwrites, so a visitor can't fake it. Anywhere else the header is ignored.
+    address.
     """
-    if is_behind_railway():
-        address = request.headers.get("X-Real-IP", "")
-    else:
-        address = request.remote_addr or ""
+    address = get_client_address()
 
     try:
         ip = ipaddress.ip_address(address.strip())
@@ -53,7 +69,7 @@ def get_network():
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
 
-    if not is_behind_railway() and (ip.is_private or ip.is_loopback):
+    if not (is_behind_railway() or is_behind_render()) and (ip.is_private or ip.is_loopback):
         return "local"
 
     if ip.version == 6:

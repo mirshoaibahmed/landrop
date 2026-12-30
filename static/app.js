@@ -10,6 +10,15 @@ const streamSaverKeepsFiles =
     !("serviceWorker" in navigator);
 const largeFileMode = Boolean(window.streamSaver) && !streamSaverKeepsFiles;
 
+// Smaller files are held in memory and saved in one go, which works in every
+// browser. Only larger ones are written to disk while they arrive.
+const STREAM_MIN_BYTES = window.LANDROP_STREAM_MIN_BYTES ?? 256 * 1024 * 1024;
+// How long the browser gets to start such a download.
+const STREAM_START_MS = window.LANDROP_STREAM_START_MS ?? 10 * 1000;
+
+// Set when a download didn't start, so that the next file doesn't wait again.
+let streamingBroken = false;
+
 if (largeFileMode) {
     streamSaver.mitm = "/static/vendor/streamsaver/mitm.html?version=2.0.0";
 }
@@ -2126,7 +2135,9 @@ function getStreamSaveFileName(relativePath) {
 }
 
 function openReceiveStream(file) {
-    if (!largeFileMode) return;
+    if (!largeFileMode || streamingBroken || file.size < STREAM_MIN_BYTES) {
+        return;
+    }
 
     try {
         file.writer = streamSaver
@@ -2171,6 +2182,40 @@ function failReceivedFile(session, text, error) {
 
 // Chromium drops downloads without an error when a page starts more than 10 of
 // them within a second.
+// Writes one piece to the download. Returns false when the download never
+// started, so the caller has to keep the piece itself.
+async function writeToStream(file, data) {
+    const writer = file.writer;
+
+    if (file.received > 0) {
+        await writer.write(new Uint8Array(data));
+        return true;
+    }
+
+    // Some browsers and extensions block the helper that saves the download.
+    // The first write then never finishes. A copy is written, so that the
+    // piece is still here afterwards.
+    let timer;
+    const started = await Promise.race([
+        writer.write(new Uint8Array(data.slice(0))).then(() => true, () => false),
+        new Promise(resolve => {
+            timer = setTimeout(resolve, STREAM_START_MS, false);
+        })
+    ]);
+
+    clearTimeout(timer);
+
+    if (!started) {
+        console.warn("The download did not start. Keeping the file in memory.");
+        streamingBroken = true;
+        writer.abort().catch(() => {});
+        file.writer = null;
+        file.card.classList.remove("stream-receive");
+    }
+
+    return started;
+}
+
 async function waitForDownloadSlot() {
     const wait = (recentSaves.at(-DOWNLOADS_PER_SECOND) || 0) + 1100 - Date.now();
 
@@ -2288,9 +2333,12 @@ async function storeChunk(session, file, data) {
 
     if (session.ended) return;
 
-    if (file.writer) {
-        await file.writer.write(new Uint8Array(data));
-    } else {
+    // A cancel while waiting for the download ends the session.
+    const written = Boolean(file.writer) && await writeToStream(file, data);
+
+    if (session.ended) return;
+
+    if (!written) {
         file.buffers.push(data);
         file.buffered += data.byteLength;
 

@@ -487,3 +487,46 @@ def test_cancel_before_saving_shows_cancelled_on_both(open_device, make_file, wh
     for page in (sender, receiver):
         assert [t["state"] for t in history(page)] == ["Cancelled"]
     assert receiver.evaluate("window.closedStreams") == 0
+
+
+# A download that never starts, as when the browser blocks StreamSaver's helper.
+STUCK_STREAM = """() => {
+    window.streamsOpened = 0;
+    window.streamSaver.createWriteStream = () => {
+        window.streamsOpened += 1;
+        return new WritableStream({ write: () => new Promise(() => {}) });
+    };
+}"""
+
+
+def test_a_download_that_never_starts_falls_back_to_memory(open_device, make_file):
+    sender = open_device("Alpha")
+    receiver = open_device("Beta", stream_saver=True)
+    receiver.add_init_script("window.TEST_STREAM_START_MS = 500")
+    receiver.reload()
+    expect(receiver.locator("#status")).to_contain_text("Online")
+    connect(sender, receiver)
+    receiver.evaluate(STUCK_STREAM)
+    files = [make_file("a.bin", 2 * MB), make_file("b.bin", MB)]
+
+    send(sender, receiver, *files)
+
+    expect_queue(sender, "Completed")
+    expect_received(receiver, *files)
+    # The second file doesn't try again.
+    assert receiver.evaluate("window.streamsOpened") == 1
+
+
+def test_small_files_do_not_depend_on_stream_saver(open_device, make_file):
+    sender = open_device("Alpha")
+    # The real StreamSaver, with nothing changed about when it is used.
+    receiver = open_device("Beta", stream_saver="real")
+    connect(sender, receiver)
+    receiver.evaluate(STUCK_STREAM)
+    photo = make_file("photo.jpg", 3 * MB)
+
+    send(sender, receiver, photo)
+
+    expect_queue(sender, "Completed")
+    expect_received(receiver, photo)
+    assert receiver.evaluate("window.streamsOpened") == 0

@@ -181,3 +181,30 @@ def test_other_websites_cannot_connect(origin, status):
     )
 
     assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "first, second, together",
+    [
+        ("203.0.113.5", "203.0.113.5", True),
+        ("203.0.113.5", "203.0.113.6", False),
+        (None, None, False),
+    ],
+)
+def test_render_uses_the_address_from_its_proxy(monkeypatch, first, second, together):
+    monkeypatch.delenv("RAILWAY_ENVIRONMENT_NAME")
+    monkeypatch.setenv("RENDER", "true")
+    clients = []
+
+    for name, address in (("a", first), ("b", second)):
+        # A visitor can write X-Real-IP or X-Forwarded-For, so they don't count.
+        headers = {"X-Real-IP": "198.51.100.1", "X-Forwarded-For": "198.51.100.1"}
+
+        if address:
+            headers["CF-Connecting-IP"] = address
+
+        client = landrop.socketio.test_client(landrop.app, headers=headers)
+        client.emit("go-online", {"deviceKey": f"key-{name}", "deviceName": name})
+        clients.append(client)
+
+    assert visible(clients[0]) == ({"a", "b"} if together else {"a"})

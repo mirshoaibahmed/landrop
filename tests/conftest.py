@@ -22,6 +22,9 @@ FAKE_STREAM_SAVER = """
 window.written = 0;
 window.closedStreams = 0;
 window.holdWrites = null;
+// The test files are small, and held writes must not count as a failure.
+window.LANDROP_STREAM_MIN_BYTES = 0;
+window.LANDROP_STREAM_START_MS = window.TEST_STREAM_START_MS ?? 60000;
 window.streamSaver = {
     createWriteStream: () => new WritableStream({
         async write(chunk) {
